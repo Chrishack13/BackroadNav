@@ -32,6 +32,7 @@ import gr.chrishack.backroadnav.model.*
 import gr.chrishack.backroadnav.myspoti.MySpotiConnectionStatus
 import gr.chrishack.backroadnav.myspoti.MySpotiFilter
 import gr.chrishack.backroadnav.myspoti.MySpotiState
+import gr.chrishack.backroadnav.rally.RallyAggressionMode
 import gr.chrishack.backroadnav.ui.theme.*
 
 @Composable
@@ -318,6 +319,9 @@ fun SettingsBottomSheet(
     onSelectVoiceLanguage: (VoiceLanguage) -> Unit,
     onReconnectMySpoti: () -> Unit,
     onToggleMySpotiOverlay: () -> Unit,
+    onToggleRallyMode: (Boolean) -> Unit,
+    onSelectRallyAggression: (RallyAggressionMode) -> Unit,
+    onChangeRallyLeadSec: (Float) -> Unit,
     onDismiss: () -> Unit,
 ) {
     val context = LocalContext.current
@@ -370,9 +374,13 @@ fun SettingsBottomSheet(
                     }
                 }
                 Text(
-                    "Δωρεάν tier χωρίς πιστωτική κάρτα. Ενεργοποιεί ζωντανά χρώματα κίνησης στον χάρτη & αυτόματη παράκαμψη μποτιλιαρίσματος.",
+                    "Πώς να πάρεις ΔΩΡΕΑΝ δεδομένα κίνησης (χωρίς κάρτα):\n" +
+                        "1. Μπες στο developer.tomtom.com & φτιάξε δωρεάν λογαριασμό.\n" +
+                        "2. Αντέγραψε το API Key από το Dashboard.\n" +
+                        "3. Επικόλλησε το εδώ → Αποθήκευση → Δοκιμή Key.",
                     fontSize = 11.sp,
-                    color = Color.White.copy(alpha = 0.65f),
+                    color = Color.White.copy(alpha = 0.72f),
+                    lineHeight = 16.sp,
                 )
                 OutlinedTextField(
                     value = keyDraft,
@@ -426,6 +434,55 @@ fun SettingsBottomSheet(
                         Text("Δοκιμάστε reroute παράκαμψης χωρίς API key", fontSize = 11.sp, color = Color.White.copy(alpha = 0.6f))
                     }
                     Switch(checked = settings.trafficDemoMode, onCheckedChange = onToggleTrafficDemo)
+                }
+            }
+
+            // Rally Co-Driver Settings Card
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(16.dp))
+                    .background(NavSurfaceHigh)
+                    .border(1.dp, NavAmber.copy(alpha = 0.5f), RoundedCornerShape(16.dp))
+                    .padding(14.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Icon(Icons.Rounded.Flag, contentDescription = null, tint = NavAmber, modifier = Modifier.size(18.dp))
+                        Text("Συνοδηγός Ράλι (Pacenotes)", fontWeight = FontWeight.Bold, color = NavAmber, fontSize = 14.sp)
+                    }
+                    Switch(checked = settings.rallyModeEnabled, onCheckedChange = onToggleRallyMode)
+                }
+                Text(
+                    "Αναλύει τη γεωμετρία κάθε στροφής, υπολογίζει γωνία, ακτίνα, προτεινόμενη ταχύτητα και συμβουλές γκαζιού/φρένου σε πραγματικό χρόνο.",
+                    fontSize = 11.sp,
+                    color = Color.White.copy(alpha = 0.68f),
+                )
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    RallyAggressionMode.entries.forEach { mode ->
+                        FilterChip(
+                            selected = settings.rallyAggression == mode,
+                            onClick = { onSelectRallyAggression(mode) },
+                            label = { Text(if (mode == RallyAggressionMode.ATTACK) "Attack" else mode.labelEl, fontSize = 11.sp, maxLines = 1) },
+                            modifier = Modifier.weight(1f),
+                        )
+                    }
+                }
+                Column(modifier = Modifier.fillMaxWidth()) {
+                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                        Text("Προειδοποίηση Συνοδηγού (χρόνος)", fontSize = 12.sp, color = Color.White.copy(alpha = 0.9f))
+                        Text("%.1f δευτ.".format(settings.rallyCalloutLeadSec), fontSize = 12.sp, color = NavAmber, fontWeight = FontWeight.Bold)
+                    }
+                    Slider(
+                        value = settings.rallyCalloutLeadSec,
+                        onValueChange = onChangeRallyLeadSec,
+                        valueRange = 2.5f..6.5f,
+                    )
                 }
             }
 

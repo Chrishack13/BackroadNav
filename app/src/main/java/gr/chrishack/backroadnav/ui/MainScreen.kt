@@ -29,6 +29,7 @@ import gr.chrishack.backroadnav.map.MapLibreView
 import gr.chrishack.backroadnav.model.*
 import gr.chrishack.backroadnav.myspoti.MySpotiFloatingOverlay
 import gr.chrishack.backroadnav.navigation.NavigationHudState
+import gr.chrishack.backroadnav.rally.RallyStagePlan
 import gr.chrishack.backroadnav.ui.components.*
 import gr.chrishack.backroadnav.ui.theme.*
 import kotlin.math.roundToInt
@@ -51,6 +52,8 @@ fun MainScreen(viewModel: MainViewModel) {
             layers = ui.settings.layers,
             routeComparison = ui.routeComparison,
             roadFeatures = ui.roadFeatures,
+            rallyStagePlan = ui.rallyStagePlan,
+            rallyModeEnabled = ui.settings.rallyModeEnabled,
             destinationPoint = ui.destination?.point,
             userLocation = ui.userLocation,
             isNavigating = ui.isNavigating,
@@ -63,8 +66,24 @@ fun MainScreen(viewModel: MainViewModel) {
             modifier = Modifier.fillMaxSize(),
         )
 
-        // ---- TOP HUD (Browse OR Active Navigation) ----
-        if (ui.isNavigating && ui.navHud != null) {
+        // ---- TOP HUD (Browse OR Active Navigation OR Rally Co-Driver Cockpit) ----
+        if (ui.isNavigating && ui.settings.rallyModeEnabled && ui.rallyHud != null) {
+            RallyCoDriverTopHud(
+                rallyHud = ui.rallyHud!!,
+                upcomingHazards = ui.navHud?.upcomingHazards.orEmpty(),
+                onSelectAggression = viewModel::setRallyAggression,
+                onRecalculate = viewModel::triggerRallyRecalculate,
+                onAcceptReroute = viewModel::acceptPendingReroute,
+                onDismissReroute = viewModel::dismissPendingReroute,
+                pendingRerouteSavedSec = ui.navHud?.pendingRerouteSavedSec ?: 0,
+                pendingRerouteReason = ui.navHud?.pendingRerouteReason,
+                hasPendingReroute = ui.navHud?.pendingRerouteRoute != null,
+                modifier = Modifier
+                    .align(Alignment.TopCenter)
+                    .statusBarsPadding()
+                    .padding(horizontal = 10.dp, vertical = 6.dp),
+            )
+        } else if (ui.isNavigating && ui.navHud != null) {
             ActiveNavigationTopHud(
                 hud = ui.navHud!!,
                 onAcceptReroute = viewModel::acceptPendingReroute,
@@ -78,11 +97,13 @@ fun MainScreen(viewModel: MainViewModel) {
             BrowseTopOverlay(
                 destination = ui.destination,
                 selectedProfile = ui.settings.selectedProfile,
+                rallyModeEnabled = ui.settings.rallyModeEnabled,
                 trafficDemoMode = ui.settings.trafficDemoMode,
                 hasTomTomKey = ui.settings.tomTomApiKey.isNotBlank(),
                 onOpenSearch = { viewModel.openSearchSheet(true) },
                 onClearDestination = viewModel::clearDestination,
                 onSelectProfile = viewModel::selectProfile,
+                onToggleRallyMode = { viewModel.requestToggleRallyMode() },
                 onOpenSettings = { viewModel.openSettingsSheet(true) },
                 modifier = Modifier
                     .align(Alignment.TopCenter)
@@ -99,7 +120,7 @@ fun MainScreen(viewModel: MainViewModel) {
             modifier = Modifier
                 .align(Alignment.TopCenter)
                 .statusBarsPadding()
-                .padding(top = if (ui.isNavigating) 172.dp else 118.dp, start = 20.dp, end = 20.dp),
+                .padding(top = if (ui.isNavigating && ui.settings.rallyModeEnabled) 256.dp else if (ui.isNavigating) 172.dp else 118.dp, start = 20.dp, end = 20.dp),
         ) {
             ui.statusBannerMessage?.let { msg ->
                 Surface(
@@ -127,6 +148,12 @@ fun MainScreen(viewModel: MainViewModel) {
             horizontalAlignment = Alignment.End,
         ) {
             if (ui.isNavigating) {
+                MapFab(
+                    icon = Icons.Rounded.Flag,
+                    tint = if (ui.settings.rallyModeEnabled) NavAmber else Color.White.copy(alpha = 0.72f),
+                    onClick = { viewModel.requestToggleRallyMode() },
+                    contentDescription = "Ράλι",
+                )
                 MapFab(
                     icon = if (ui.settings.voiceMuted) Icons.Rounded.VolumeOff else Icons.Rounded.VolumeUp,
                     tint = if (ui.settings.voiceMuted) NavDanger else Color.White,
@@ -229,11 +256,14 @@ fun MainScreen(viewModel: MainViewModel) {
                     selectedProfile = ui.settings.selectedProfile,
                     routeComparison = ui.routeComparison,
                     featureCounts = ui.routeFeatureCounts,
+                    rallyStagePlan = ui.rallyStagePlan,
+                    rallyModeEnabled = ui.settings.rallyModeEnabled,
                     isRouting = ui.isRouting,
                     routingError = ui.routingError,
                     trafficDemoMode = ui.settings.trafficDemoMode,
                     manualBlocksCount = ui.manualBlocks.size,
                     onSelectProfile = viewModel::selectProfile,
+                    onToggleRallyMode = { viewModel.requestToggleRallyMode() },
                     onToggleTrafficDemo = { viewModel.toggleTrafficDemoMode(!ui.settings.trafficDemoMode) },
                     onStartNav = { viewModel.startNavigation(simulate = false) },
                     onStartSim = { viewModel.startNavigation(simulate = true) },
@@ -291,7 +321,17 @@ fun MainScreen(viewModel: MainViewModel) {
                 onSelectVoiceLanguage = viewModel::setVoiceLanguage,
                 onReconnectMySpoti = viewModel::refreshMySpotiConnection,
                 onToggleMySpotiOverlay = viewModel::toggleShowMySpotiOverlay,
+                onToggleRallyMode = { viewModel.requestToggleRallyMode(it) },
+                onSelectRallyAggression = viewModel::setRallyAggression,
+                onChangeRallyLeadSec = viewModel::setRallyCalloutLeadSec,
                 onDismiss = { viewModel.openSettingsSheet(false) },
+            )
+        }
+
+        if (ui.showRallyDisclaimerDialog) {
+            RallyDisclaimerDialog(
+                onConfirm = viewModel::confirmRallyDisclaimer,
+                onDismiss = viewModel::dismissRallyDisclaimer,
             )
         }
 
@@ -322,11 +362,13 @@ fun MainScreen(viewModel: MainViewModel) {
 private fun BrowseTopOverlay(
     destination: PlaceResult?,
     selectedProfile: RoutingProfile,
+    rallyModeEnabled: Boolean,
     trafficDemoMode: Boolean,
     hasTomTomKey: Boolean,
     onOpenSearch: () -> Unit,
     onClearDestination: () -> Unit,
     onSelectProfile: (RoutingProfile) -> Unit,
+    onToggleRallyMode: () -> Unit,
     onOpenSettings: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
@@ -393,13 +435,41 @@ private fun BrowseTopOverlay(
             }
         }
 
-        // Quick profile chips row
+        // Quick profile chips row + Rally Co-Driver toggle chip
         Row(
             modifier = Modifier
                 .fillMaxWidth()
                 .horizontalScroll(rememberScrollState()),
             horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
+            Surface(
+                shape = RoundedCornerShape(50),
+                color = if (rallyModeEnabled) NavAmber else Color(0xE6142030),
+                border = androidx.compose.foundation.BorderStroke(
+                    1.2.dp,
+                    if (rallyModeEnabled) NavAmber else NavAmber.copy(alpha = 0.6f),
+                ),
+                modifier = Modifier.clickable(onClick = onToggleRallyMode),
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    Icon(
+                        Icons.Rounded.Flag,
+                        contentDescription = null,
+                        tint = if (rallyModeEnabled) Color(0xFF0A0F17) else NavAmber,
+                        modifier = Modifier.size(14.dp),
+                    )
+                    Text(
+                        text = if (rallyModeEnabled) "Ράλι ON" else "Ράλι",
+                        color = if (rallyModeEnabled) Color(0xFF0A0F17) else NavAmber,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.ExtraBold,
+                    )
+                }
+            }
             RoutingProfile.entries.forEach { profile ->
                 val selected = profile == selectedProfile
                 val accent = Color(android.graphics.Color.parseColor(profile.routeColorHex))
@@ -605,11 +675,14 @@ private fun RoutePreviewCard(
     selectedProfile: RoutingProfile,
     routeComparison: RouteComparison?,
     featureCounts: Map<RoadFeatureType, Int>,
+    rallyStagePlan: RallyStagePlan?,
+    rallyModeEnabled: Boolean,
     isRouting: Boolean,
     routingError: String?,
     trafficDemoMode: Boolean,
     manualBlocksCount: Int,
     onSelectProfile: (RoutingProfile) -> Unit,
+    onToggleRallyMode: () -> Unit,
     onToggleTrafficDemo: () -> Unit,
     onStartNav: () -> Unit,
     onStartSim: () -> Unit,
@@ -705,6 +778,25 @@ private fun RoutePreviewCard(
                 if (stops > 0) CountBadge("STOP: $stops", Color(0xFFEF4444))
                 if (crossings > 0) CountBadge("Διαβάσεις: $crossings", Color(0xFF3B82F6))
                 if (cams > 0) CountBadge("Κάμερες: $cams", NavAmber)
+                if (rallyStagePlan != null && rallyStagePlan.corners.isNotEmpty()) {
+                    CountBadge(
+                        "Ράλι: ${rallyStagePlan.corners.size} στρ. • ${rallyStagePlan.hairpinCount} φουρκ. • ${rallyStagePlan.difficultyScore}/10",
+                        NavAmber,
+                    )
+                }
+                Surface(
+                    color = if (rallyModeEnabled) NavAmber.copy(alpha = 0.28f) else Color.White.copy(alpha = 0.1f),
+                    shape = RoundedCornerShape(8.dp),
+                    modifier = Modifier.clickable(onClick = onToggleRallyMode),
+                ) {
+                    Text(
+                        text = if (rallyModeEnabled) "Συνοδηγός Ράλι: ON" else "Συνοδηγός Ράλι",
+                        color = if (rallyModeEnabled) NavAmber else Color.White.copy(alpha = 0.85f),
+                        fontSize = 10.sp,
+                        fontWeight = FontWeight.Bold,
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                    )
+                }
                 Surface(
                     color = if (trafficDemoMode) NavAmber.copy(alpha = 0.25f) else Color.White.copy(alpha = 0.1f),
                     shape = RoundedCornerShape(8.dp),

@@ -9,6 +9,8 @@ import android.os.Bundle
 import android.os.Looper
 import gr.chrishack.backroadnav.model.GeoUtils
 import gr.chrishack.backroadnav.model.LatLngPoint
+import gr.chrishack.backroadnav.rally.RallyAggressionMode
+import gr.chrishack.backroadnav.rally.RallyStagePlan
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -121,6 +123,8 @@ class SimulatedGpsDriver {
         routeShape: List<LatLngPoint>,
         baseSpeedKmh: Double = 46.0,
         speedMultiplier: Double = 1.5,
+        rallyStagePlan: RallyStagePlan? = null,
+        rallyAggression: RallyAggressionMode = RallyAggressionMode.SPORT,
         onFix: (LocationFix) -> Unit,
         onFinished: () -> Unit,
     ) {
@@ -133,6 +137,7 @@ class SimulatedGpsDriver {
             var traveled = 0.0
             var segIdx = 0
             val tickMs = 250L
+            var curSpeedKmh = if (rallyStagePlan != null) 58.0 else baseSpeedKmh
             while (traveled < totalDist) {
                 while (segIdx < routeShape.lastIndex - 1 && cumDist[segIdx + 1] < traveled) {
                     segIdx++
@@ -148,10 +153,40 @@ class SimulatedGpsDriver {
                     lon = a.lon + (b.lon - a.lon) * t,
                 )
                 val bearing = GeoUtils.bearingDegrees(a, b).toFloat()
+
+                // Dynamic rally speed simulation: accelerate on straights, approach corners hot, brake toward target
+                if (rallyStagePlan != null) {
+                    val straightMax = minOf(92.0, rallyAggression.maxSpeedKmh)
+                    val activeCorner = rallyStagePlan.corners.firstOrNull { traveled <= it.endDistMeters }
+                    val desiredSpeed = when {
+                        activeCorner == null -> straightMax
+                        traveled >= activeCorner.startDistMeters - 10.0 -> {
+                            activeCorner.targetSpeedKmh(rallyAggression).toDouble()
+                        }
+                        else -> {
+                            val distToCorner = activeCorner.startDistMeters - traveled
+                            val target = activeCorner.targetSpeedKmh(rallyAggression).toDouble()
+                            when {
+                                distToCorner > 180.0 -> straightMax
+                                distToCorner > 70.0 -> (target + 18.0).coerceAtMost(straightMax)
+                                else -> (target + 10.0).coerceAtMost(straightMax)
+                            }
+                        }
+                    }
+                    val step = if (desiredSpeed > curSpeedKmh) 4.0 else -6.5
+                    curSpeedKmh = if (kotlin.math.abs(desiredSpeed - curSpeedKmh) < kotlin.math.abs(step)) {
+                        desiredSpeed
+                    } else {
+                        curSpeedKmh + step
+                    }.coerceIn(22.0, straightMax)
+                } else {
+                    curSpeedKmh = baseSpeedKmh
+                }
+
                 onFix(
                     LocationFix(
                         point = pos,
-                        speedKmh = baseSpeedKmh,
+                        speedKmh = curSpeedKmh,
                         bearingDeg = bearing,
                         accuracyMeters = 3.0f,
                         timestampMs = System.currentTimeMillis(),
@@ -159,7 +194,7 @@ class SimulatedGpsDriver {
                     )
                 )
                 delay(tickMs)
-                val metersPerTick = (baseSpeedKmh / 3.6) * speedMultiplier * (tickMs / 1000.0)
+                val metersPerTick = (curSpeedKmh / 3.6) * speedMultiplier * (tickMs / 1000.0)
                 traveled += metersPerTick
             }
             val finalPt = routeShape.last()

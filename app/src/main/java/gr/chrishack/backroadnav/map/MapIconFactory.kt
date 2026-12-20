@@ -19,6 +19,13 @@ object MapIconFactory {
     const val ICON_TRAFFIC_JAM = "ic_traffic_jam"
     const val ICON_DEST_PIN = "ic_destination_pin"
     const val ICON_USER_PUCK = "ic_user_puck"
+    const val ICON_RALLY_H = "ic_rally_h"
+    const val ICON_RALLY_1 = "ic_rally_1"
+    const val ICON_RALLY_2 = "ic_rally_2"
+    const val ICON_RALLY_3 = "ic_rally_3"
+    const val ICON_RALLY_4 = "ic_rally_4"
+    const val ICON_RALLY_5 = "ic_rally_5"
+    const val ICON_RALLY_6 = "ic_rally_6"
 
     fun createAll(): Map<String, Bitmap> = mapOf(
         ICON_TRAFFIC_LIGHT to drawTrafficLight(),
@@ -30,7 +37,31 @@ object MapIconFactory {
         ICON_TRAFFIC_JAM to drawTrafficJam(),
         ICON_DEST_PIN to drawDestinationPin(),
         ICON_USER_PUCK to drawUserPuck(),
+        ICON_RALLY_H to drawRallyBadge("H", "#DC2626"),
+        ICON_RALLY_1 to drawRallyBadge("1", "#EF4444"),
+        ICON_RALLY_2 to drawRallyBadge("2", "#F97316"),
+        ICON_RALLY_3 to drawRallyBadge("3", "#F59E0B"),
+        ICON_RALLY_4 to drawRallyBadge("4", "#EAB308"),
+        ICON_RALLY_5 to drawRallyBadge("5", "#84CC16"),
+        ICON_RALLY_6 to drawRallyBadge("6", "#22C55E"),
     )
+
+    private fun drawRallyBadge(label: String, colorHex: String): Bitmap {
+        val size = 56
+        val bmp = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888)
+        val c = Canvas(bmp)
+        c.drawCircle(28f, 28f, 25f, aaPaint(Color.WHITE))
+        c.drawCircle(28f, 28f, 21f, aaPaint(Color.parseColor(colorHex)))
+        val txt = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.parseColor("#0B1120")
+            textSize = 26f
+            typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+            textAlign = Paint.Align.CENTER
+        }
+        val fm = txt.fontMetrics
+        c.drawText(label, 28f, 28f - (fm.ascent + fm.descent) / 2f, txt)
+        return bmp
+    }
 
     private fun aaPaint(color: Int, style: Paint.Style = Paint.Style.FILL, strokeW: Float = 0f): Paint =
         Paint(Paint.ANTI_ALIAS_FLAG).apply {

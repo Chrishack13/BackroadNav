@@ -8,6 +8,7 @@ import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import gr.chrishack.backroadnav.model.*
+import gr.chrishack.backroadnav.rally.RallyAggressionMode
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
 import kotlinx.serialization.encodeToString
@@ -26,6 +27,10 @@ data class UserSettings(
     val voiceMuted: Boolean = false,
     val trafficDemoMode: Boolean = false,
     val showMySpotiOverlay: Boolean = true,
+    val rallyModeEnabled: Boolean = false,
+    val rallyAggression: RallyAggressionMode = RallyAggressionMode.SPORT,
+    val rallyCalloutLeadSec: Float = 4.2f,
+    val rallyDisclaimerAccepted: Boolean = false,
     val savedPlaces: List<PlaceResult> = emptyList(),
     val recentPlaces: List<PlaceResult> = emptyList(),
     val homePlace: PlaceResult? = null,
@@ -53,6 +58,10 @@ class AppPreferences(private val context: Context) {
         val VOICE_MUTED = booleanPreferencesKey("voice_muted")
         val TRAFFIC_DEMO = booleanPreferencesKey("traffic_demo_mode")
         val SHOW_MYSPOTI = booleanPreferencesKey("show_myspoti_overlay")
+        val RALLY_MODE = booleanPreferencesKey("rally_mode_enabled")
+        val RALLY_AGGRESSION = stringPreferencesKey("rally_aggression")
+        val RALLY_LEAD_SEC = androidx.datastore.preferences.core.floatPreferencesKey("rally_callout_lead_sec")
+        val RALLY_DISCLAIMER = booleanPreferencesKey("rally_disclaimer_accepted")
         val SAVED_PLACES = stringPreferencesKey("saved_places")
         val RECENT_PLACES = stringPreferencesKey("recent_places")
         val HOME_PLACE = stringPreferencesKey("home_place")
@@ -83,6 +92,12 @@ class AppPreferences(private val context: Context) {
             voiceMuted = prefs[Keys.VOICE_MUTED] ?: false,
             trafficDemoMode = prefs[Keys.TRAFFIC_DEMO] ?: false,
             showMySpotiOverlay = prefs[Keys.SHOW_MYSPOTI] ?: true,
+            rallyModeEnabled = prefs[Keys.RALLY_MODE] ?: false,
+            rallyAggression = prefs[Keys.RALLY_AGGRESSION]
+                ?.let { runCatching { RallyAggressionMode.valueOf(it) }.getOrNull() }
+                ?: RallyAggressionMode.SPORT,
+            rallyCalloutLeadSec = (prefs[Keys.RALLY_LEAD_SEC] ?: 4.2f).coerceIn(2.5f, 6.5f),
+            rallyDisclaimerAccepted = prefs[Keys.RALLY_DISCLAIMER] ?: false,
             savedPlaces = prefs[Keys.SAVED_PLACES]
                 ?.let { runCatching { json.decodeFromString<List<PlaceResult>>(it) }.getOrNull() }
                 ?: emptyList(),
@@ -135,6 +150,22 @@ class AppPreferences(private val context: Context) {
 
     suspend fun setShowMySpotiOverlay(show: Boolean) {
         context.dataStore.edit { it[Keys.SHOW_MYSPOTI] = show }
+    }
+
+    suspend fun setRallyModeEnabled(enabled: Boolean) {
+        context.dataStore.edit { it[Keys.RALLY_MODE] = enabled }
+    }
+
+    suspend fun setRallyAggression(mode: RallyAggressionMode) {
+        context.dataStore.edit { it[Keys.RALLY_AGGRESSION] = mode.name }
+    }
+
+    suspend fun setRallyCalloutLeadSec(sec: Float) {
+        context.dataStore.edit { it[Keys.RALLY_LEAD_SEC] = sec.coerceIn(2.5f, 6.5f) }
+    }
+
+    suspend fun setRallyDisclaimerAccepted(accepted: Boolean) {
+        context.dataStore.edit { it[Keys.RALLY_DISCLAIMER] = accepted }
     }
 
     suspend fun addRecentPlace(place: PlaceResult) {

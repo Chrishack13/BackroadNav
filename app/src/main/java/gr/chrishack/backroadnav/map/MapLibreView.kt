@@ -11,6 +11,7 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import gr.chrishack.backroadnav.model.*
 import gr.chrishack.backroadnav.navigation.LocationFix
+import gr.chrishack.backroadnav.rally.RallyStagePlan
 import org.maplibre.android.camera.CameraPosition
 import org.maplibre.android.camera.CameraUpdateFactory
 import org.maplibre.android.geometry.LatLng
@@ -36,6 +37,7 @@ private const val SRC_ACTIVE_ROUTE = "src_active_route"
 private const val SRC_CONGESTION = "src_congestion"
 private const val SRC_AVOID_ZONES = "src_avoid_zones"
 private const val SRC_ROAD_FEATURES = "src_road_features"
+private const val SRC_RALLY_CORNERS = "src_rally_corners"
 private const val SRC_DEST_PIN = "src_dest_pin"
 private const val SRC_USER_PUCK = "src_user_puck"
 
@@ -50,6 +52,7 @@ private const val LYR_CONGESTION_PT = "lyr_congestion_pt"
 private const val LYR_AVOID_FILL = "lyr_avoid_fill"
 private const val LYR_AVOID_BORDER = "lyr_avoid_border"
 private const val LYR_ROAD_FEATURES = "lyr_road_features"
+private const val LYR_RALLY_CORNERS = "lyr_rally_corners"
 private const val LYR_DEST_PIN = "lyr_dest_pin"
 private const val LYR_USER_PUCK = "lyr_user_puck"
 
@@ -66,6 +69,8 @@ fun MapLibreView(
     layers: LayerVisibility,
     routeComparison: RouteComparison?,
     roadFeatures: List<RoadFeature>,
+    rallyStagePlan: RallyStagePlan?,
+    rallyModeEnabled: Boolean,
     destinationPoint: LatLngPoint?,
     userLocation: LocationFix?,
     isNavigating: Boolean,
@@ -229,6 +234,24 @@ fun MapLibreView(
         style.getSourceAs<GeoJsonSource>(SRC_ROAD_FEATURES)?.setGeoJson(FeatureCollection.fromFeatures(features))
     }
 
+    // Update Rally Corner Grade Badges on the route when Rally Mode is active
+    LaunchedEffect(mapRef, styleReady, rallyStagePlan, rallyModeEnabled) {
+        val style = mapRef?.style ?: return@LaunchedEffect
+        if (!styleReady) return@LaunchedEffect
+        val fc = if (rallyModeEnabled && rallyStagePlan != null) {
+            val pts = rallyStagePlan.corners.map { c ->
+                Feature.fromGeometry(Point.fromLngLat(c.apexPoint.lon, c.apexPoint.lat)).apply {
+                    addStringProperty("icon", c.grade.iconKey)
+                    addNumberProperty("sort", c.grade.numericGrade)
+                }
+            }
+            FeatureCollection.fromFeatures(pts)
+        } else {
+            FeatureCollection.fromFeatures(emptyArray())
+        }
+        style.getSourceAs<GeoJsonSource>(SRC_RALLY_CORNERS)?.setGeoJson(fc)
+    }
+
     // Update destination marker
     LaunchedEffect(mapRef, styleReady, destinationPoint) {
         val style = mapRef?.style ?: return@LaunchedEffect
@@ -353,6 +376,7 @@ private fun setupManagedLayers(style: Style) {
     style.addSource(GeoJsonSource(SRC_CONGESTION))
     style.addSource(GeoJsonSource(SRC_AVOID_ZONES))
     style.addSource(GeoJsonSource(SRC_ROAD_FEATURES))
+    style.addSource(GeoJsonSource(SRC_RALLY_CORNERS))
     style.addSource(GeoJsonSource(SRC_DEST_PIN))
     style.addSource(GeoJsonSource(SRC_USER_PUCK))
 
@@ -483,6 +507,28 @@ private fun setupManagedLayers(style: Style) {
                 PropertyFactory.iconImage(MapIconFactory.ICON_TRAFFIC_JAM),
                 PropertyFactory.iconSize(0.75f),
                 PropertyFactory.iconAllowOverlap(true),
+            )
+        }
+    )
+
+    // Rally pacenote corner grade badges
+    style.addLayer(
+        SymbolLayer(LYR_RALLY_CORNERS, SRC_RALLY_CORNERS).apply {
+            minZoom = 11.2f
+            setProperties(
+                PropertyFactory.iconImage(Expression.get("icon")),
+                PropertyFactory.iconSize(
+                    Expression.interpolate(
+                        Expression.linear(),
+                        Expression.zoom(),
+                        Expression.stop(11.5, 0.45f),
+                        Expression.stop(14, 0.65f),
+                        Expression.stop(17, 0.85f),
+                    )
+                ),
+                PropertyFactory.iconAllowOverlap(true),
+                PropertyFactory.iconIgnorePlacement(true),
+                PropertyFactory.symbolSortKey(Expression.get("sort")),
             )
         }
     )

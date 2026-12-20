@@ -8,6 +8,7 @@ import gr.chrishack.backroadnav.model.*
 import gr.chrishack.backroadnav.myspoti.MySpotiController
 import gr.chrishack.backroadnav.myspoti.MySpotiState
 import gr.chrishack.backroadnav.navigation.*
+import gr.chrishack.backroadnav.rally.*
 import gr.chrishack.backroadnav.routing.*
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -44,6 +45,10 @@ data class MainUiState(
     val statusBannerMessage: String? = null,
     val mySpotiState: MySpotiState = MySpotiState(),
     val simSpeedMultiplier: Double = 1.5,
+    val rallyStagePlan: RallyStagePlan? = null,
+    val rallyHud: RallyHudState? = null,
+    val showRallyDisclaimerDialog: Boolean = false,
+    val rallyRecalculateCount: Int = 0,
 ) {
     val isNavigating: Boolean get() = navHud != null
 }
@@ -59,6 +64,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val gpsSimulator = SimulatedGpsDriver()
     private val voiceManager = VoiceGuidanceManager(application)
     private val navEngine = NavigationEngine()
+    private val rallyCoDriver = RallyCoDriverEngine()
     val mySpotiController = MySpotiController(application)
 
     private val _ui = MutableStateFlow(MainUiState())
@@ -223,17 +229,25 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     routeShape = comparison.activeRoute.shape,
                     allFeatures = _ui.value.roadFeatures,
                 )
+                val stagePlan = RallyPacenoteAnalyzer.analyzeRoute(
+                    route = comparison.activeRoute,
+                    roadFeatures = _ui.value.roadFeatures,
+                )
                 _ui.update {
                     it.copy(
                         routeComparison = comparison,
                         routeFeatureCounts = counts,
+                        rallyStagePlan = stagePlan,
                         isRouting = false,
                         fitBoundsRequestToken = if (fitBounds) it.fitBoundsRequestToken + 1 else it.fitBoundsRequestToken,
                     )
                 }
                 if (isAutoReroute && _ui.value.isNavigating) {
                     navEngine.reset(comparison.activeRoute)
-                    val msg = if (comparison.trafficAnalysis.estimatedSavedSeconds > 30) {
+                    rallyCoDriver.reset(comparison.activeRoute.id)
+                    val msg = if (_ui.value.settings.rallyModeEnabled) {
+                        "Επαναϋπολογισμός συνοδηγού ράλι! ${stagePlan.corners.size} στροφές."
+                    } else if (comparison.trafficAnalysis.estimatedSavedSeconds > 30) {
                         val savedMin = (comparison.trafficAnalysis.estimatedSavedSeconds / 60.0).roundToInt().coerceAtLeast(1)
                         "Νέα διαδρομή αποφυγής κίνησης (-$savedMin λ.)"
                     } else {
@@ -313,9 +327,27 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun startNavigation(simulate: Boolean = false) {
         val route = _ui.value.routeComparison?.activeRoute ?: return
         navEngine.reset(route)
+        val stagePlan = _ui.value.rallyStagePlan?.takeIf { it.routeId == route.id }
+            ?: RallyPacenoteAnalyzer.analyzeRoute(route, _ui.value.roadFeatures)
+        rallyCoDriver.reset(route.id)
+        val rallyOn = _ui.value.settings.rallyModeEnabled
+        val initialRallyHud = if (rallyOn) {
+            rallyCoDriver.onTick(
+                stagePlan = stagePlan,
+                currentSpeedKmh = 0.0,
+                alongDistMeters = 0.0,
+                aggression = _ui.value.settings.rallyAggression,
+                calloutLeadSec = _ui.value.settings.rallyCalloutLeadSec,
+                language = _ui.value.settings.voiceLanguage,
+                recalculateCount = _ui.value.rallyRecalculateCount,
+            ).first
+        } else null
+
         _ui.update {
             it.copy(
                 followUser = true,
+                rallyStagePlan = stagePlan,
+                rallyHud = initialRallyHud,
                 navHud = NavigationHudState(
                     activeRoute = route,
                     currentManeuver = route.maneuvers.firstOrNull(),
@@ -329,10 +361,18 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val firstInstruction = route.maneuvers.firstOrNull()?.instruction.orEmpty()
         NavigationForegroundService.startOrUpdate(
             getApplication(),
-            title = if (firstInstruction.isNotBlank()) firstInstruction else "Ενεργή πλοήγηση",
+            title = if (rallyOn) "Ράλι • ${stagePlan.corners.size} στροφές" else if (firstInstruction.isNotBlank()) firstInstruction else "Ενεργή πλοήγηση",
             subtitle = "${route.profile.shortLabelEl} • ${formatKm(route.totalLengthKm)}",
         )
-        if (firstInstruction.isNotBlank()) {
+        if (rallyOn) {
+            voiceManager.speak(
+                if (_ui.value.settings.voiceLanguage == VoiceLanguage.GREEK) {
+                    "Συνοδηγός ράλι έτοιμος. Ρυθμός ${_ui.value.settings.rallyAggression.labelEl}. ${stagePlan.corners.size} στροφές μπροστά. Καλή οδήγηση!"
+                } else {
+                    "Rally co-driver ready. ${stagePlan.corners.size} corners ahead."
+                }
+            )
+        } else if (firstInstruction.isNotBlank()) {
             voiceManager.speak(
                 if (_ui.value.settings.voiceLanguage == VoiceLanguage.GREEK) {
                     "Ξεκινάει η πλοήγηση με προφίλ ${route.profile.shortLabelEl}. $firstInstruction"
@@ -347,7 +387,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 scope = viewModelScope,
                 routeShape = route.shape,
                 baseSpeedKmh = 46.0,
-                speedMultiplier = _ui.value.simSpeedMultiplier,
+                speedMultiplier = if (rallyOn) 1.0 else _ui.value.simSpeedMultiplier,
+                rallyStagePlan = if (rallyOn) stagePlan else null,
+                rallyAggression = _ui.value.settings.rallyAggression,
                 onFix = { fix -> handleLocationFix(fix) },
                 onFinished = {
                     showBanner("Ολοκληρώθηκε η προσομοίωση διαδρομής")
@@ -365,6 +407,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _ui.update {
             it.copy(
                 navHud = null,
+                rallyHud = null,
                 followUser = false,
             )
         }
@@ -373,9 +416,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun acceptPendingReroute() {
         val pending = _ui.value.navHud?.pendingRerouteRoute ?: return
         navEngine.reset(pending.activeRoute)
+        val stagePlan = RallyPacenoteAnalyzer.analyzeRoute(pending.activeRoute, _ui.value.roadFeatures)
+        rallyCoDriver.reset(pending.activeRoute.id)
         _ui.update {
             it.copy(
                 routeComparison = pending,
+                rallyStagePlan = stagePlan,
                 navHud = it.navHud?.copy(
                     activeRoute = pending.activeRoute,
                     pendingRerouteRoute = null,
@@ -414,26 +460,58 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             language = _ui.value.settings.voiceLanguage,
         )
 
+        val settings = _ui.value.settings
+        val stagePlan = _ui.value.rallyStagePlan
+        val alongDistMeters = (activeRoute.totalLengthKm - tick.hudState.remainingDistanceKm).coerceAtLeast(0.0) * 1000.0
+        val rallyResult = if (settings.rallyModeEnabled && stagePlan != null) {
+            rallyCoDriver.onTick(
+                stagePlan = stagePlan,
+                currentSpeedKmh = fix.speedKmh,
+                alongDistMeters = alongDistMeters,
+                aggression = settings.rallyAggression,
+                calloutLeadSec = settings.rallyCalloutLeadSec,
+                language = settings.voiceLanguage,
+                recalculateCount = _ui.value.rallyRecalculateCount,
+            )
+        } else null
+
         _ui.update {
             it.copy(
                 navHud = tick.hudState.copy(
                     pendingRerouteReason = it.navHud?.pendingRerouteReason,
                     pendingRerouteSavedSec = it.navHud?.pendingRerouteSavedSec ?: 0,
                     pendingRerouteRoute = it.navHud?.pendingRerouteRoute,
-                )
+                ),
+                rallyHud = rallyResult?.first,
             )
         }
 
         val m = tick.hudState.currentManeuver
         if (m != null) {
+            val notifTitle = if (rallyResult != null) {
+                rallyResult.first.liveCalloutText
+            } else {
+                "${formatMeters(tick.hudState.distanceToManeuverMeters)} • ${m.instruction}"
+            }
             NavigationForegroundService.startOrUpdate(
                 getApplication(),
-                title = "${formatMeters(tick.hudState.distanceToManeuverMeters)} • ${m.instruction}",
+                title = notifTitle,
                 subtitle = "${formatDuration(tick.hudState.remainingDurationSec)} • ${formatKm(tick.hudState.remainingDistanceKm)} • Άφιξη ${tick.hudState.arrivalTimeText}",
             )
         }
 
-        tick.voicePrompt?.let { voiceManager.speak(it) }
+        // Prioritize Rally Co-Driver callouts while keeping arrival & speed-camera warnings
+        val normalPrompt = tick.voicePrompt
+        if (rallyResult != null) {
+            val isCriticalNormal = tick.hudState.arrived || (normalPrompt?.contains("κάμερα", ignoreCase = true) == true) ||
+                (normalPrompt?.contains("camera", ignoreCase = true) == true)
+            when {
+                isCriticalNormal && normalPrompt != null -> voiceManager.speak(normalPrompt)
+                rallyResult.second != null -> voiceManager.speak(rallyResult.second!!)
+            }
+        } else {
+            normalPrompt?.let { voiceManager.speak(it) }
+        }
 
         if (tick.shouldRerouteOffRoute && _ui.value.settings.tuning.autoRerouteOnTraffic) {
             recalculateRoute(fitBounds = false, isAutoReroute = true)
@@ -513,7 +591,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             val fetched = overpassClient.fetchFeaturesInBounds(bbox)
             mergeRoadFeatures(fetched)
             val counts = RouteHazardMatcher.countOnRoute(route.shape, _ui.value.roadFeatures)
-            _ui.update { it.copy(routeFeatureCounts = counts) }
+            val stagePlan = RallyPacenoteAnalyzer.analyzeRoute(route, _ui.value.roadFeatures)
+            _ui.update { it.copy(routeFeatureCounts = counts, rallyStagePlan = stagePlan) }
         }
     }
 
@@ -616,6 +695,76 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val next = !_ui.value.settings.showMySpotiOverlay
         viewModelScope.launch { prefs.setShowMySpotiOverlay(next) }
         _ui.update { it.copy(settings = it.settings.copy(showMySpotiOverlay = next)) }
+    }
+
+    // ---- Rally Co-Driver Controls ----
+
+    fun requestToggleRallyMode(forceValue: Boolean? = null) {
+        val current = _ui.value.settings.rallyModeEnabled
+        val target = forceValue ?: !current
+        if (target && !_ui.value.settings.rallyDisclaimerAccepted) {
+            _ui.update { it.copy(showRallyDisclaimerDialog = true) }
+            return
+        }
+        applyRallyModeEnabled(target)
+    }
+
+    fun confirmRallyDisclaimer() {
+        viewModelScope.launch { prefs.setRallyDisclaimerAccepted(true) }
+        _ui.update {
+            it.copy(
+                showRallyDisclaimerDialog = false,
+                settings = it.settings.copy(rallyDisclaimerAccepted = true),
+            )
+        }
+        applyRallyModeEnabled(true)
+    }
+
+    fun dismissRallyDisclaimer() {
+        _ui.update { it.copy(showRallyDisclaimerDialog = false) }
+    }
+
+    private fun applyRallyModeEnabled(enabled: Boolean) {
+        viewModelScope.launch { prefs.setRallyModeEnabled(enabled) }
+        _ui.update { it.copy(settings = it.settings.copy(rallyModeEnabled = enabled)) }
+        if (enabled) {
+            val activeRoute = _ui.value.routeComparison?.activeRoute
+            if (activeRoute != null) {
+                val plan = RallyPacenoteAnalyzer.analyzeRoute(activeRoute, _ui.value.roadFeatures)
+                rallyCoDriver.reset(activeRoute.id)
+                _ui.update { it.copy(rallyStagePlan = plan) }
+                showBanner("Συνοδηγός Ράλι ON — ${plan.corners.size} στροφές")
+            } else {
+                showBanner("Λειτουργία Ράλι ενεργοποιήθηκε")
+            }
+        } else {
+            _ui.update { it.copy(rallyHud = null) }
+            showBanner("Λειτουργία Ράλι OFF")
+        }
+    }
+
+    fun setRallyAggression(mode: RallyAggressionMode) {
+        viewModelScope.launch { prefs.setRallyAggression(mode) }
+        _ui.update {
+            it.copy(
+                settings = it.settings.copy(rallyAggression = mode),
+                rallyHud = it.rallyHud?.copy(aggression = mode),
+            )
+        }
+        showBanner("Ρυθμός Ράλι: ${mode.labelEl}")
+    }
+
+    fun setRallyCalloutLeadSec(sec: Float) {
+        val clamped = sec.coerceIn(2.5f, 6.5f)
+        viewModelScope.launch { prefs.setRallyCalloutLeadSec(clamped) }
+        _ui.update { it.copy(settings = it.settings.copy(rallyCalloutLeadSec = clamped)) }
+    }
+
+    fun triggerRallyRecalculate() {
+        _ui.update { it.copy(rallyRecalculateCount = it.rallyRecalculateCount + 1) }
+        if (_ui.value.destination != null) {
+            recalculateRoute(fitBounds = false, isAutoReroute = true)
+        }
     }
 
     fun dismissStatusBanner() = _ui.update { it.copy(statusBannerMessage = null) }
