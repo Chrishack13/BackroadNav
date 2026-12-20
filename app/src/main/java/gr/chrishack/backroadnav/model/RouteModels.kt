@@ -65,4 +65,14 @@ data class RouteComparison(
     val trafficAnalysis: TrafficAnalysis = TrafficAnalysis(),
     val manualBlocks: List<ManualTrafficBlock> = emptyList(),
     val computedAtMs: Long = System.currentTimeMillis(),
-)
+) {
+    /** Returns all unique selectable routes in display order (active first). */
+    val allSelectableRoutes: List<NavRoute>
+        get() = buildList {
+            add(activeRoute)
+            alternates.forEach { if (it.id != activeRoute.id) add(it) }
+            baselineMainRoute?.let { b ->
+                if (none { it.id == b.id }) add(b)
+            }
+        }
+}

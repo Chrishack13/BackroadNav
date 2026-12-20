@@ -1,6 +1,9 @@
 package gr.chrishack.backroadnav.routing
 
 import gr.chrishack.backroadnav.model.*
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlin.math.max
 import kotlin.math.roundToInt
 
@@ -19,6 +22,36 @@ class TrafficAwareRouter(
         const val MAX_EXCLUDE_POLYGONS = 18
         const val MIN_ORIGIN_DEST_CLEARANCE_M = 250.0
         const val CORRIDOR_MATCH_DISTANCE_M = 180.0
+        const val MAX_SELECTABLE_ROUTES = 5
+
+        /**
+         * Pure corridor deduplicator: removes routes whose 5 evenly spaced interior points
+         * (20%, 35%, 50%, 65%, 80%) lie virtually on top of an already-kept route
+         * (avg distance < 65 m AND max distance < 140 m).
+         */
+        fun deduplicateRoutes(
+            candidates: List<NavRoute>,
+            maxRoutes: Int = MAX_SELECTABLE_ROUTES,
+        ): List<NavRoute> {
+            val kept = mutableListOf<NavRoute>()
+            val fractions = doubleArrayOf(0.20, 0.35, 0.50, 0.65, 0.80)
+            for (cand in candidates) {
+                if (cand.shape.size < 2) continue
+                val isDuplicate = kept.any { existing ->
+                    if (existing.id == cand.id) return@any true
+                    val dists = fractions.map { frac ->
+                        val idx = (cand.shape.lastIndex * frac).roundToInt().coerceIn(0, cand.shape.lastIndex)
+                        GeoUtils.snapToPolyline(cand.shape[idx], existing.shape).second
+                    }
+                    dists.average() < 65.0 && (dists.maxOrNull() ?: 0.0) < 140.0
+                }
+                if (!isDuplicate) {
+                    kept.add(cand)
+                    if (kept.size >= maxRoutes) break
+                }
+            }
+            return kept
+        }
     }
 
     suspend fun computeRoute(
@@ -31,7 +64,8 @@ class TrafficAwareRouter(
         tomTomApiKey: String,
         trafficDemoMode: Boolean,
         manualBlocks: List<ManualTrafficBlock> = emptyList(),
-    ): RouteComparison {
+        enableMultiStrategy: Boolean = true,
+    ): RouteComparison = coroutineScope {
         // Pass 1A: Desired profile route
         val profileRoutes = valhallaClient.fetchRoutes(
             endpoint = endpoint,
@@ -43,7 +77,10 @@ class TrafficAwareRouter(
             alternates = 2,
         )
         val initialRoute = profileRoutes.first()
-        val initialAlternates = profileRoutes.drop(1)
+        val extraCandidates = mutableListOf<NavRoute>()
+        extraCandidates.addAll(profileRoutes.drop(1).mapIndexed { i, r ->
+            r.copy(isAlternate = true, label = "${profile.shortLabelEl} #${i + 2}")
+        })
 
         // Pass 1B: Baseline main-road route for comparison & traffic corridor scanning
         val baselineRoute = if (profile != RoutingProfile.FASTEST) {
@@ -57,11 +94,89 @@ class TrafficAwareRouter(
                     language = language,
                     alternates = 0,
                     ignoreUserTuning = true,
-                ).firstOrNull()
+                ).firstOrNull()?.copy(isAlternate = true, label = "Γρήγορη (Κύριος Δρόμος)")
             }.getOrNull() ?: initialRoute
         } else {
             initialRoute
         }
+
+        // Pass 1C: Parallel multi-strategy discovery (3–5 genuinely distinct routes!)
+        if (enableMultiStrategy) {
+            data class StrategySpec(
+                val p: RoutingProfile,
+                val shortest: Boolean,
+                val label: String,
+                val tuningOverride: RoutingTuning = tuning,
+            )
+
+            val specs = when (profile) {
+                RoutingProfile.SIDE_STREETS -> listOf(
+                    StrategySpec(
+                        RoutingProfile.SIDE_STREETS,
+                        shortest = true,
+                        label = "Στενά (Σύντομη)",
+                        tuningOverride = tuning.copy(highwayAvoidance = 1f, sideStreetPreference = 1f),
+                    ),
+                    StrategySpec(RoutingProfile.BACKROADS, shortest = false, label = "Επαρχιακοί"),
+                )
+                RoutingProfile.BACKROADS, RoutingProfile.MOTO_TWISTY -> listOf(
+                    StrategySpec(RoutingProfile.SIDE_STREETS, shortest = true, label = "Στενά / Bypass"),
+                    StrategySpec(RoutingProfile.NO_TOLLS, shortest = false, label = "Χωρίς Διόδια"),
+                )
+                RoutingProfile.FASTEST, RoutingProfile.NO_TOLLS -> listOf(
+                    StrategySpec(RoutingProfile.BACKROADS, shortest = false, label = "Επαρχιακοί"),
+                    StrategySpec(RoutingProfile.SIDE_STREETS, shortest = false, label = "Στενά / Bypass"),
+                )
+            }
+
+            val parallelResults = specs.map { spec ->
+                async {
+                    runCatching {
+                        valhallaClient.fetchRoutes(
+                            endpoint = endpoint,
+                            origin = origin,
+                            destination = destination,
+                            profile = spec.p,
+                            tuning = spec.tuningOverride,
+                            language = language,
+                            alternates = 1,
+                            shortest = spec.shortest,
+                        ).mapIndexed { idx, r ->
+                            r.copy(
+                                isAlternate = true,
+                                label = if (idx == 0) spec.label else "${spec.label} #${idx + 1}",
+                            )
+                        }
+                    }.getOrDefault(emptyList())
+                }
+            }.awaitAll().flatten()
+
+            extraCandidates.addAll(parallelResults)
+
+            // Guarantee extra corridor on backroad/side-street trips > 2.5 km via mid-route detour probe
+            val preliminaryUnique = deduplicateRoutes(listOf(initialRoute) + extraCandidates)
+            if (preliminaryUnique.size < 3 && initialRoute.totalLengthKm > 2.5 && initialRoute.shape.size >= 6) {
+                val midPt = initialRoute.shape[initialRoute.shape.size / 2]
+                if (GeoUtils.isSafeToExclude(midPt, origin, destination, 400.0)) {
+                    val detourPoly = listOf(GeoUtils.createAvoidPolygon(midPt, 160.0, sides = 8))
+                    val detourRoutes = runCatching {
+                        valhallaClient.fetchRoutes(
+                            endpoint = endpoint,
+                            origin = origin,
+                            destination = destination,
+                            profile = profile,
+                            tuning = tuning,
+                            language = language,
+                            excludePolygons = detourPoly,
+                            alternates = 0,
+                        ).map { it.copy(isAlternate = true, label = "${profile.shortLabelEl} (Άλλος Άξονας)") }
+                    }.getOrDefault(emptyList())
+                    extraCandidates.addAll(detourRoutes)
+                }
+            }
+        }
+
+        val initialAlternates = extraCandidates
 
         // Gather traffic data (Live TomTom / Demo Simulator / Manual long-press blocks)
         val hasKey = tomTomApiKey.isNotBlank()
@@ -191,7 +306,7 @@ class TrafficAwareRouter(
         // Pass 2: If congestion or manual blocks exist on route, re-route around them!
         val shouldBypass = filteredPolygons.isNotEmpty()
         var activeRoute = initialRoute.copy(trafficDelaySec = estimatedDelaySec.toDouble())
-        var bypassAlternates = initialAlternates
+        var bypassAlternates: List<NavRoute> = initialAlternates
         var savedSeconds = 0
 
         if (shouldBypass) {
@@ -241,10 +356,15 @@ class TrafficAwareRouter(
             sourceLabel = sourceLabel,
         )
 
-        return RouteComparison(
+        val combinedAlternates = deduplicateRoutes(
+            listOf(activeRoute) + bypassAlternates + listOfNotNull(baselineRoute.takeIf { it.id != activeRoute.id }),
+            maxRoutes = MAX_SELECTABLE_ROUTES,
+        ).filter { it.id != activeRoute.id }
+
+        return@coroutineScope RouteComparison(
             activeRoute = activeRoute,
-            baselineMainRoute = if (activeRoute.id != baselineRoute.id) baselineRoute else null,
-            alternates = bypassAlternates,
+            baselineMainRoute = if (activeRoute.id != baselineRoute.id && combinedAlternates.none { it.id == baselineRoute.id }) baselineRoute else null,
+            alternates = combinedAlternates,
             trafficAnalysis = analysis,
             manualBlocks = manualBlocks,
         )

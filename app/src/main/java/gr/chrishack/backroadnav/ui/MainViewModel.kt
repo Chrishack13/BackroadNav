@@ -18,7 +18,13 @@ import java.io.File
 import java.util.UUID
 import kotlin.math.roundToInt
 
+enum class AppMode {
+    NAVIGATION,
+    RALLY,
+}
+
 data class MainUiState(
+    val appMode: AppMode = AppMode.NAVIGATION,
     val settings: UserSettings = UserSettings(),
     val userLocation: LocationFix? = null,
     val searchQuery: String = "",
@@ -47,10 +53,14 @@ data class MainUiState(
     val simSpeedMultiplier: Double = 1.5,
     val rallyStagePlan: RallyStagePlan? = null,
     val rallyHud: RallyHudState? = null,
+    val freeDriveHorizon: FreeDriveHorizonResult? = null,
+    val isTracingHorizon: Boolean = false,
+    val isFreeDriveSimulating: Boolean = false,
     val showRallyDisclaimerDialog: Boolean = false,
     val rallyRecalculateCount: Int = 0,
 ) {
     val isNavigating: Boolean get() = navHud != null
+    val isFreeDriveRallyActive: Boolean get() = appMode == AppMode.RALLY && destination == null && navHud == null
 }
 
 class MainViewModel(application: Application) : AndroidViewModel(application) {
@@ -59,6 +69,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val trafficClient = TrafficClient()
     private val trafficAwareRouter = TrafficAwareRouter(valhallaClient, trafficClient)
     private val overpassClient = OverpassClient(cacheDir = File(application.cacheDir, "overpass_tiles"))
+    private val freeDriveHorizonClient = FreeDriveHorizonClient(
+        valhallaClient = valhallaClient,
+        cacheDir = File(application.cacheDir, "overpass_road_tiles"),
+    )
     private val geocodingClient = GeocodingClient()
     private val locationTracker = LocationTracker(application)
     private val gpsSimulator = SimulatedGpsDriver()
@@ -72,8 +86,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private var searchJob: Job? = null
     private var routeJob: Job? = null
+    private var horizonJob: Job? = null
     private var overpassJob: Job? = null
     private var trafficLoopJob: Job? = null
+    private var lastHorizonTraceMs = 0L
     private var lastKnownMapCenter = LatLngPoint(37.9838, 23.7275) // Athens default
 
     init {
@@ -95,7 +111,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
         viewModelScope.launch {
             locationTracker.location.collect { fix ->
-                if (fix != null && _ui.value.navHud?.isSimulated != true) {
+                if (fix != null && _ui.value.navHud?.isSimulated != true && !_ui.value.isFreeDriveSimulating) {
                     handleLocationFix(fix)
                 }
             }
@@ -193,6 +209,93 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     // ---- Routing & Profiles ----
+
+    /** Switches top-level mode between standard Navigation and standalone Rally Co-Driver. */
+    fun setAppMode(mode: AppMode) {
+        if (mode == AppMode.RALLY) {
+            if (!_ui.value.settings.rallyDisclaimerAccepted) {
+                _ui.update { it.copy(showRallyDisclaimerDialog = true) }
+                return
+            }
+            applyAppMode(AppMode.RALLY)
+        } else {
+            applyAppMode(AppMode.NAVIGATION)
+        }
+    }
+
+    private fun applyAppMode(mode: AppMode) {
+        if (mode == AppMode.RALLY) {
+            viewModelScope.launch { prefs.setRallyModeEnabled(true) }
+            _ui.update {
+                it.copy(
+                    appMode = AppMode.RALLY,
+                    settings = it.settings.copy(rallyModeEnabled = true),
+                    followUser = if (it.destination == null) true else it.followUser,
+                )
+            }
+            if (_ui.value.destination == null) {
+                val loc = _ui.value.userLocation
+                val startPos = loc?.point ?: lastKnownMapCenter
+                val startHeading = loc?.bearingDeg?.toDouble() ?: 35.0
+                traceFreeDriveHorizon(startPos, startHeading, force = true)
+                showBanner("Free-Drive Ράλι ON — αναγνώριση δρόμου...")
+            } else {
+                val activeRoute = _ui.value.routeComparison?.activeRoute
+                if (activeRoute != null) {
+                    val plan = RallyPacenoteAnalyzer.analyzeRoute(activeRoute, _ui.value.roadFeatures)
+                    rallyCoDriver.reset(activeRoute.id)
+                    _ui.update { it.copy(rallyStagePlan = plan) }
+                    showBanner("Ράλι Stage ON — ${plan.corners.size} στροφές")
+                }
+            }
+        } else {
+            if (_ui.value.isFreeDriveSimulating) {
+                gpsSimulator.stop()
+            }
+            horizonJob?.cancel()
+            viewModelScope.launch { prefs.setRallyModeEnabled(false) }
+            _ui.update {
+                it.copy(
+                    appMode = AppMode.NAVIGATION,
+                    settings = it.settings.copy(rallyModeEnabled = false),
+                    rallyHud = if (it.isNavigating) it.rallyHud else null,
+                    isFreeDriveSimulating = false,
+                    freeDriveHorizon = null,
+                )
+            }
+            showBanner("Λειτουργία Πλοήγησης")
+        }
+    }
+
+    /** Switches active route to any candidate route tapped on the map or in the horizontal cards. */
+    fun selectCandidateRoute(routeId: String) {
+        val comp = _ui.value.routeComparison ?: return
+        if (comp.activeRoute.id == routeId) return
+        val chosen = comp.allSelectableRoutes.firstOrNull { it.id == routeId } ?: return
+        val remainingAlts = comp.allSelectableRoutes.filter { it.id != chosen.id }
+        val updatedComp = comp.copy(
+            activeRoute = chosen.copy(isAlternate = false),
+            alternates = remainingAlts.map { it.copy(isAlternate = true) },
+            baselineMainRoute = null,
+        )
+        val counts = RouteHazardMatcher.countOnRoute(chosen.shape, _ui.value.roadFeatures)
+        val stagePlan = RallyPacenoteAnalyzer.analyzeRoute(chosen, _ui.value.roadFeatures)
+        rallyCoDriver.reset(chosen.id)
+        _ui.update {
+            it.copy(
+                routeComparison = updatedComp,
+                routeFeatureCounts = counts,
+                rallyStagePlan = stagePlan,
+            )
+        }
+        showBanner("Επιλέχθηκε: ${chosen.label} (${formatDuration(chosen.effectiveDurationSec)})")
+    }
+
+    /** Quick category search triggered by SearchOverlay chips. */
+    fun searchQuickCategory(query: String) {
+        _ui.update { it.copy(searchQuery = query) }
+        onSearchQueryChanged(query)
+    }
 
     fun selectProfile(profile: RoutingProfile) {
         viewModelScope.launch { prefs.setSelectedProfile(profile) }
@@ -449,7 +552,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private fun handleLocationFix(fix: LocationFix) {
         _ui.update { it.copy(userLocation = fix) }
-        val hud = _ui.value.navHud ?: return
+        val hud = _ui.value.navHud
+
+        // Case A: Standalone Free-Drive Rally Mode (NO destination required!)
+        if (hud == null && _ui.value.appMode == AppMode.RALLY && _ui.value.destination == null) {
+            handleFreeDriveRallyTick(fix)
+            return
+        }
+
+        if (hud == null) return
         val activeRoute = _ui.value.routeComparison?.activeRoute ?: hud.activeRoute
 
         val tick = navEngine.onLocationUpdate(
@@ -515,6 +626,137 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
         if (tick.shouldRerouteOffRoute && _ui.value.settings.tuning.autoRerouteOnTraffic) {
             recalculateRoute(fitBounds = false, isAutoReroute = true)
+        }
+    }
+
+    private fun handleFreeDriveRallyTick(fix: LocationFix) {
+        val currentHorizon = _ui.value.freeDriveHorizon
+        val now = System.currentTimeMillis()
+        val stale = FreeDriveHorizonClient.isHorizonStale(
+            position = fix.point,
+            headingDeg = fix.bearingDeg.toDouble(),
+            horizonRoute = currentHorizon?.route,
+        )
+        if (stale && (now - lastHorizonTraceMs) > 4500L && !_ui.value.isTracingHorizon) {
+            traceFreeDriveHorizon(fix.point, fix.bearingDeg.toDouble(), force = false)
+        }
+
+        val horizon = currentHorizon ?: return
+        val shape = horizon.route.shape
+        if (shape.size < 2) return
+        val (segIdx, _, proj) = GeoUtils.snapToPolyline(fix.point, shape)
+        val cum = GeoUtils.cumulativeDistancesMeters(shape)
+        val alongMeters = cum[segIdx] + GeoUtils.haversineMeters(shape[segIdx], proj)
+
+        val (rallyHud, spoken) = rallyCoDriver.onTick(
+            stagePlan = horizon.stagePlan,
+            currentSpeedKmh = fix.speedKmh,
+            alongDistMeters = alongMeters,
+            aggression = _ui.value.settings.rallyAggression,
+            calloutLeadSec = _ui.value.settings.rallyCalloutLeadSec,
+            language = _ui.value.settings.voiceLanguage,
+            recalculateCount = _ui.value.rallyRecalculateCount,
+        )
+        _ui.update { it.copy(rallyHud = rallyHud, rallyStagePlan = horizon.stagePlan) }
+        if (spoken != null) {
+            voiceManager.speak(spoken)
+        }
+    }
+
+    private fun traceFreeDriveHorizon(position: LatLngPoint, headingDeg: Double, force: Boolean) {
+        if (!force && _ui.value.isTracingHorizon) return
+        lastHorizonTraceMs = System.currentTimeMillis()
+        horizonJob?.cancel()
+        horizonJob = viewModelScope.launch {
+            _ui.update { it.copy(isTracingHorizon = true) }
+            val result = freeDriveHorizonClient.computeHorizon(
+                valhallaEndpoint = _ui.value.settings.valhallaEndpoint,
+                position = position,
+                headingDeg = headingDeg,
+                roadFeatures = _ui.value.roadFeatures,
+            )
+            // Warm Overpass road tile cache in background for instant future turn-off re-tracing
+            launch { freeDriveHorizonClient.warmTileCacheAround(position) }
+
+            if (result != null) {
+                rallyCoDriver.reset(result.route.id)
+                val (initialHud, _) = rallyCoDriver.onTick(
+                    stagePlan = result.stagePlan,
+                    currentSpeedKmh = _ui.value.userLocation?.speedKmh ?: 0.0,
+                    alongDistMeters = 0.0,
+                    aggression = _ui.value.settings.rallyAggression,
+                    calloutLeadSec = _ui.value.settings.rallyCalloutLeadSec,
+                    language = _ui.value.settings.voiceLanguage,
+                    recalculateCount = _ui.value.rallyRecalculateCount,
+                )
+                _ui.update {
+                    it.copy(
+                        freeDriveHorizon = result,
+                        rallyStagePlan = result.stagePlan,
+                        rallyHud = initialHud,
+                        isTracingHorizon = false,
+                    )
+                }
+            } else {
+                _ui.update { it.copy(isTracingHorizon = false) }
+            }
+        }
+    }
+
+    /** Starts or stops a realistic Free-Drive Rally simulation on a real twisty road (zero destination!). */
+    fun toggleFreeDriveSimulation() {
+        if (_ui.value.isFreeDriveSimulating) {
+            gpsSimulator.stop()
+            _ui.update { it.copy(isFreeDriveSimulating = false) }
+            showBanner("Διακόπηκε η προσομοίωση Free-Drive")
+            return
+        }
+
+        // Use current horizon if it has corners, otherwise load Penteli mountain road demo horizon!
+        viewModelScope.launch {
+            val current = _ui.value.freeDriveHorizon?.takeIf { it.route.shape.size >= 6 }
+            val demoHorizon = current ?: run {
+                _ui.update { it.copy(isTracingHorizon = true) }
+                // Penteli twisty provincial road (38.0555, 23.8695 heading 35°)
+                val origin = LatLngPoint(38.0555, 23.8695)
+                freeDriveHorizonClient.computeHorizon(
+                    valhallaEndpoint = _ui.value.settings.valhallaEndpoint,
+                    position = origin,
+                    headingDeg = 35.0,
+                    roadFeatures = _ui.value.roadFeatures,
+                    preferCachedOsm = false,
+                )
+            }
+            if (demoHorizon == null) {
+                _ui.update { it.copy(isTracingHorizon = false) }
+                showBanner("Δεν βρέθηκε δρόμος για προσομοίωση")
+                return@launch
+            }
+            rallyCoDriver.reset(demoHorizon.route.id)
+            _ui.update {
+                it.copy(
+                    freeDriveHorizon = demoHorizon,
+                    rallyStagePlan = demoHorizon.stagePlan,
+                    isTracingHorizon = false,
+                    isFreeDriveSimulating = true,
+                    followUser = true,
+                )
+            }
+            showBanner("Free-Drive Demo: ${demoHorizon.roadName} (${demoHorizon.stagePlan.corners.size} στρ.)")
+            voiceManager.speak("Ξεκινάει ελεύθερη οδήγηση ράλι. ${demoHorizon.stagePlan.corners.size} στροφές μπροστά!")
+            gpsSimulator.start(
+                scope = viewModelScope,
+                routeShape = demoHorizon.route.shape,
+                baseSpeedKmh = 62.0,
+                speedMultiplier = 1.0,
+                rallyStagePlan = demoHorizon.stagePlan,
+                rallyAggression = _ui.value.settings.rallyAggression,
+                onFix = { fix -> handleLocationFix(fix) },
+                onFinished = {
+                    _ui.update { it.copy(isFreeDriveSimulating = false) }
+                    showBanner("Ολοκληρώθηκε ο ορίζοντας Free-Drive")
+                },
+            )
         }
     }
 
@@ -725,22 +967,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     private fun applyRallyModeEnabled(enabled: Boolean) {
-        viewModelScope.launch { prefs.setRallyModeEnabled(enabled) }
-        _ui.update { it.copy(settings = it.settings.copy(rallyModeEnabled = enabled)) }
-        if (enabled) {
-            val activeRoute = _ui.value.routeComparison?.activeRoute
-            if (activeRoute != null) {
-                val plan = RallyPacenoteAnalyzer.analyzeRoute(activeRoute, _ui.value.roadFeatures)
-                rallyCoDriver.reset(activeRoute.id)
-                _ui.update { it.copy(rallyStagePlan = plan) }
-                showBanner("Συνοδηγός Ράλι ON — ${plan.corners.size} στροφές")
-            } else {
-                showBanner("Λειτουργία Ράλι ενεργοποιήθηκε")
-            }
-        } else {
-            _ui.update { it.copy(rallyHud = null) }
-            showBanner("Λειτουργία Ράλι OFF")
-        }
+        applyAppMode(if (enabled) AppMode.RALLY else AppMode.NAVIGATION)
     }
 
     fun setRallyAggression(mode: RallyAggressionMode) {
@@ -764,6 +991,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _ui.update { it.copy(rallyRecalculateCount = it.rallyRecalculateCount + 1) }
         if (_ui.value.destination != null) {
             recalculateRoute(fitBounds = false, isAutoReroute = true)
+        } else {
+            val loc = _ui.value.userLocation
+            val pos = loc?.point ?: lastKnownMapCenter
+            val hdg = loc?.bearingDeg?.toDouble() ?: 35.0
+            traceFreeDriveHorizon(pos, hdg, force = true)
+            showBanner("Επαναϋπολογισμός εμπρός δρόμου...")
+            voiceManager.speak("Επαναϋπολογισμός συνοδηγού ράλι!")
         }
     }
 

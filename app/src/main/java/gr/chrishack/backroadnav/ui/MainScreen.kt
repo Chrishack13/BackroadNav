@@ -18,6 +18,7 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
@@ -29,6 +30,7 @@ import gr.chrishack.backroadnav.map.MapLibreView
 import gr.chrishack.backroadnav.model.*
 import gr.chrishack.backroadnav.myspoti.MySpotiFloatingOverlay
 import gr.chrishack.backroadnav.navigation.NavigationHudState
+import gr.chrishack.backroadnav.rally.FreeDriveHorizonResult
 import gr.chrishack.backroadnav.rally.RallyStagePlan
 import gr.chrishack.backroadnav.ui.components.*
 import gr.chrishack.backroadnav.ui.theme.*
@@ -39,9 +41,9 @@ fun MainScreen(viewModel: MainViewModel) {
     val ui by viewModel.ui.collectAsState()
     val context = LocalContext.current
 
-    // Keep screen awake during active turn-by-turn navigation
-    LaunchedEffect(ui.isNavigating) {
-        (context as? MainActivity)?.setKeepScreenOn(ui.isNavigating)
+    // Keep screen awake during active navigation OR Free-Drive Rally Mode
+    LaunchedEffect(ui.isNavigating, ui.appMode) {
+        (context as? MainActivity)?.setKeepScreenOn(ui.isNavigating || ui.appMode == AppMode.RALLY)
     }
 
     Box(modifier = Modifier.fillMaxSize()) {
@@ -53,20 +55,22 @@ fun MainScreen(viewModel: MainViewModel) {
             routeComparison = ui.routeComparison,
             roadFeatures = ui.roadFeatures,
             rallyStagePlan = ui.rallyStagePlan,
-            rallyModeEnabled = ui.settings.rallyModeEnabled,
+            rallyModeEnabled = ui.appMode == AppMode.RALLY || ui.settings.rallyModeEnabled,
+            freeDriveHorizonRoute = if (ui.isFreeDriveRallyActive) ui.freeDriveHorizon?.route else null,
             destinationPoint = ui.destination?.point,
             userLocation = ui.userLocation,
-            isNavigating = ui.isNavigating,
+            isNavigating = ui.isNavigating || ui.isFreeDriveSimulating,
             followUser = ui.followUser,
             cameraRequestToken = ui.cameraRequestToken,
             fitBoundsRequestToken = ui.fitBoundsRequestToken,
             onCameraBoundsIdle = viewModel::onMapBoundsIdle,
             onUserManualPan = viewModel::onUserManualPan,
             onLongPress = viewModel::onMapLongPress,
+            onSelectRoute = viewModel::selectCandidateRoute,
             modifier = Modifier.fillMaxSize(),
         )
 
-        // ---- TOP HUD (Browse OR Active Navigation OR Rally Co-Driver Cockpit) ----
+        // ---- TOP HUD (Browse OR Free-Drive Rally Cockpit OR Active Stage/Nav) ----
         if (ui.isNavigating && ui.settings.rallyModeEnabled && ui.rallyHud != null) {
             RallyCoDriverTopHud(
                 rallyHud = ui.rallyHud!!,
@@ -83,6 +87,59 @@ fun MainScreen(viewModel: MainViewModel) {
                     .statusBarsPadding()
                     .padding(horizontal = 10.dp, vertical = 6.dp),
             )
+        } else if (ui.isFreeDriveRallyActive) {
+            Column(
+                modifier = Modifier
+                    .align(Alignment.TopCenter)
+                    .statusBarsPadding()
+                    .padding(horizontal = 10.dp, vertical = 6.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                ModeSwitcherPill(
+                    appMode = ui.appMode,
+                    onSelectMode = viewModel::setAppMode,
+                )
+                if (ui.rallyHud != null) {
+                    RallyCoDriverTopHud(
+                        rallyHud = ui.rallyHud!!,
+                        upcomingHazards = emptyList(),
+                        onSelectAggression = viewModel::setRallyAggression,
+                        onRecalculate = viewModel::triggerRallyRecalculate,
+                        onAcceptReroute = {},
+                        onDismissReroute = {},
+                        pendingRerouteSavedSec = 0,
+                        pendingRerouteReason = null,
+                        hasPendingReroute = false,
+                    )
+                } else {
+                    Surface(
+                        color = Color(0xEC0C141F),
+                        shape = RoundedCornerShape(18.dp),
+                        border = androidx.compose.foundation.BorderStroke(1.dp, NavAmber.copy(alpha = 0.5f)),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        ) {
+                            if (ui.isTracingHorizon) {
+                                CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp, color = NavAmber)
+                            } else {
+                                Icon(Icons.Rounded.Flag, contentDescription = null, tint = NavAmber)
+                            }
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text("Free-Drive Ράλι Έτοιμο", color = NavAmber, fontWeight = FontWeight.Bold, fontSize = 13.sp)
+                                Text(
+                                    "Οδηγήστε χωρίς προορισμό ή πατήστε «Δοκιμή Δρόμου» κάτω για ζωντανό demo.",
+                                    color = Color.White.copy(alpha = 0.72f),
+                                    fontSize = 11.sp,
+                                )
+                            }
+                        }
+                    }
+                }
+            }
         } else if (ui.isNavigating && ui.navHud != null) {
             ActiveNavigationTopHud(
                 hud = ui.navHud!!,
@@ -95,15 +152,15 @@ fun MainScreen(viewModel: MainViewModel) {
             )
         } else {
             BrowseTopOverlay(
+                appMode = ui.appMode,
                 destination = ui.destination,
                 selectedProfile = ui.settings.selectedProfile,
-                rallyModeEnabled = ui.settings.rallyModeEnabled,
                 trafficDemoMode = ui.settings.trafficDemoMode,
                 hasTomTomKey = ui.settings.tomTomApiKey.isNotBlank(),
+                onSelectMode = viewModel::setAppMode,
                 onOpenSearch = { viewModel.openSearchSheet(true) },
                 onClearDestination = viewModel::clearDestination,
                 onSelectProfile = viewModel::selectProfile,
-                onToggleRallyMode = { viewModel.requestToggleRallyMode() },
                 onOpenSettings = { viewModel.openSettingsSheet(true) },
                 modifier = Modifier
                     .align(Alignment.TopCenter)
@@ -139,62 +196,79 @@ fun MainScreen(viewModel: MainViewModel) {
             }
         }
 
-        // ---- RIGHT-SIDE FLOATING MAP ACTION BUTTONS ----
+        // ---- RIGHT-SIDE GROUPED FROSTED ACTION RAIL ----
         Column(
             modifier = Modifier
                 .align(Alignment.CenterEnd)
-                .padding(end = 12.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp),
-            horizontalAlignment = Alignment.End,
+                .padding(end = 10.dp)
+                .clip(RoundedCornerShape(24.dp))
+                .background(
+                    Brush.verticalGradient(
+                        listOf(Color(0xE8131E2E), Color(0xEC0C141F))
+                    )
+                )
+                .border(1.dp, Color.White.copy(alpha = 0.12f), RoundedCornerShape(24.dp))
+                .padding(vertical = 4.dp, horizontal = 2.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
         ) {
             if (ui.isNavigating) {
-                MapFab(
+                RailIconButton(
                     icon = Icons.Rounded.Flag,
                     tint = if (ui.settings.rallyModeEnabled) NavAmber else Color.White.copy(alpha = 0.72f),
                     onClick = { viewModel.requestToggleRallyMode() },
                     contentDescription = "Ράλι",
                 )
-                MapFab(
+                RailDivider()
+                RailIconButton(
                     icon = if (ui.settings.voiceMuted) Icons.Rounded.VolumeOff else Icons.Rounded.VolumeUp,
                     tint = if (ui.settings.voiceMuted) NavDanger else Color.White,
                     onClick = viewModel::toggleVoiceMuted,
                     contentDescription = "Φωνή",
                 )
-                MapFab(
+                RailDivider()
+                RailIconButton(
                     icon = Icons.Rounded.AltRoute,
+                    tint = Color.White,
                     onClick = viewModel::fitRouteOverview,
                     contentDescription = "Επισκόπηση",
                 )
+                RailDivider()
             }
-            MapFab(
+            RailIconButton(
                 icon = Icons.Rounded.Layers,
+                tint = Color.White,
                 onClick = { viewModel.openLayersSheet(true) },
                 contentDescription = "Επίπεδα",
             )
-            MapFab(
+            RailDivider()
+            RailIconButton(
                 icon = Icons.Rounded.Traffic,
-                tint = if (ui.settings.layers.liveTraffic && (ui.settings.tomTomApiKey.isNotBlank() || ui.settings.trafficDemoMode)) NavDanger else Color.White.copy(alpha = 0.72f),
+                tint = if (ui.settings.layers.liveTraffic && (ui.settings.tomTomApiKey.isNotBlank() || ui.settings.trafficDemoMode)) NavDanger else Color.White.copy(alpha = 0.7f),
                 onClick = {
                     val layers = ui.settings.layers
                     viewModel.updateLayers(layers.copy(liveTraffic = !layers.liveTraffic))
                 },
                 contentDescription = "Κίνηση",
             )
-            MapFab(
+            RailDivider()
+            RailIconButton(
                 icon = Icons.Rounded.MusicNote,
-                tint = if (ui.settings.showMySpotiOverlay) Color(0xFF1DB954) else Color.White.copy(alpha = 0.7f),
+                tint = if (ui.settings.showMySpotiOverlay) Color(0xFF1DB954) else Color.White.copy(alpha = 0.65f),
                 onClick = viewModel::toggleShowMySpotiOverlay,
                 contentDescription = "MySpoti",
             )
-            MapFab(
+            RailDivider()
+            RailIconButton(
                 icon = Icons.Rounded.MyLocation,
                 tint = if (ui.followUser) NavPrimary else Color.White,
                 onClick = viewModel::recenterCamera,
                 contentDescription = "Κεντράρισμα",
             )
             if (!ui.isNavigating) {
-                MapFab(
+                RailDivider()
+                RailIconButton(
                     icon = Icons.Rounded.Tune,
+                    tint = Color.White,
                     onClick = { viewModel.openSettingsSheet(true) },
                     contentDescription = "Ρυθμίσεις",
                 )
@@ -250,6 +324,16 @@ fun MainScreen(viewModel: MainViewModel) {
                     hud = ui.navHud!!,
                     onStop = viewModel::stopNavigation,
                 )
+            } else if (ui.isFreeDriveRallyActive) {
+                FreeDriveRallyBottomBar(
+                    horizon = ui.freeDriveHorizon,
+                    speedKmh = ui.userLocation?.speedKmh ?: 0.0,
+                    isSimulating = ui.isFreeDriveSimulating,
+                    isTracing = ui.isTracingHorizon,
+                    onRecalculate = viewModel::triggerRallyRecalculate,
+                    onToggleSim = viewModel::toggleFreeDriveSimulation,
+                    onOpenSearch = { viewModel.openSearchSheet(true) },
+                )
             } else if (ui.destination != null) {
                 RoutePreviewCard(
                     destination = ui.destination!!,
@@ -262,7 +346,7 @@ fun MainScreen(viewModel: MainViewModel) {
                     routingError = ui.routingError,
                     trafficDemoMode = ui.settings.trafficDemoMode,
                     manualBlocksCount = ui.manualBlocks.size,
-                    onSelectProfile = viewModel::selectProfile,
+                    onSelectRoute = viewModel::selectCandidateRoute,
                     onToggleRallyMode = { viewModel.requestToggleRallyMode() },
                     onToggleTrafficDemo = { viewModel.toggleTrafficDemoMode(!ui.settings.trafficDemoMode) },
                     onStartNav = { viewModel.startNavigation(simulate = false) },
@@ -284,6 +368,7 @@ fun MainScreen(viewModel: MainViewModel) {
                 homePlace = ui.settings.homePlace,
                 workPlace = ui.settings.workPlace,
                 onQueryChange = viewModel::onSearchQueryChanged,
+                onQuickCategory = viewModel::searchQuickCategory,
                 onSelectPlace = viewModel::selectDestination,
                 onClose = { viewModel.openSearchSheet(false) },
             )
@@ -359,16 +444,90 @@ fun MainScreen(viewModel: MainViewModel) {
 }
 
 @Composable
+private fun ModeSwitcherPill(
+    appMode: AppMode,
+    onSelectMode: (AppMode) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    Row(
+        modifier = modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(50))
+            .background(Color(0xEB0E1723))
+            .border(1.dp, Color.White.copy(alpha = 0.14f), RoundedCornerShape(50))
+            .padding(3.dp),
+        horizontalArrangement = Arrangement.spacedBy(4.dp),
+    ) {
+        val navSelected = appMode == AppMode.NAVIGATION
+        val rallySelected = appMode == AppMode.RALLY
+        Surface(
+            color = if (navSelected) NavPrimary else Color.Transparent,
+            shape = RoundedCornerShape(50),
+            modifier = Modifier
+                .weight(1f)
+                .clickable { onSelectMode(AppMode.NAVIGATION) },
+        ) {
+            Row(
+                modifier = Modifier.padding(vertical = 8.dp),
+                horizontalArrangement = Arrangement.Center,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Icon(
+                    Icons.Rounded.Map,
+                    contentDescription = null,
+                    tint = if (navSelected) Color(0xFF04131E) else Color.White.copy(alpha = 0.78f),
+                    modifier = Modifier.size(16.dp),
+                )
+                Spacer(Modifier.width(5.dp))
+                Text(
+                    text = "Πλοήγηση",
+                    color = if (navSelected) Color(0xFF04131E) else Color.White.copy(alpha = 0.85f),
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.ExtraBold,
+                )
+            }
+        }
+        Surface(
+            color = if (rallySelected) NavAmber else Color.Transparent,
+            shape = RoundedCornerShape(50),
+            modifier = Modifier
+                .weight(1f)
+                .clickable { onSelectMode(AppMode.RALLY) },
+        ) {
+            Row(
+                modifier = Modifier.padding(vertical = 8.dp),
+                horizontalArrangement = Arrangement.Center,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Icon(
+                    Icons.Rounded.Flag,
+                    contentDescription = null,
+                    tint = if (rallySelected) Color(0xFF0A0F17) else NavAmber,
+                    modifier = Modifier.size(16.dp),
+                )
+                Spacer(Modifier.width(5.dp))
+                Text(
+                    text = "Ράλι",
+                    color = if (rallySelected) Color(0xFF0A0F17) else NavAmber,
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.ExtraBold,
+                )
+            }
+        }
+    }
+}
+
+@Composable
 private fun BrowseTopOverlay(
+    appMode: AppMode,
     destination: PlaceResult?,
     selectedProfile: RoutingProfile,
-    rallyModeEnabled: Boolean,
     trafficDemoMode: Boolean,
     hasTomTomKey: Boolean,
+    onSelectMode: (AppMode) -> Unit,
     onOpenSearch: () -> Unit,
     onClearDestination: () -> Unit,
     onSelectProfile: (RoutingProfile) -> Unit,
-    onToggleRallyMode: () -> Unit,
     onOpenSettings: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
@@ -376,23 +535,29 @@ private fun BrowseTopOverlay(
         modifier = modifier.fillMaxWidth(),
         verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
+        ModeSwitcherPill(appMode = appMode, onSelectMode = onSelectMode)
+
         // Search pill
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .clip(RoundedCornerShape(28.dp))
-                .background(Color(0xEE111A26))
-                .border(1.dp, Color.White.copy(alpha = 0.14f), RoundedCornerShape(28.dp))
+                .clip(RoundedCornerShape(26.dp))
+                .background(
+                    Brush.verticalGradient(
+                        listOf(Color(0xF2152131), Color(0xEE0E1723))
+                    )
+                )
+                .border(1.dp, Color.White.copy(alpha = 0.14f), RoundedCornerShape(26.dp))
                 .clickable(onClick = onOpenSearch)
-                .padding(horizontal = 16.dp, vertical = 12.dp),
+                .padding(horizontal = 16.dp, vertical = 11.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(10.dp),
         ) {
-            Icon(Icons.Rounded.Search, contentDescription = null, tint = NavPrimary, modifier = Modifier.size(22.dp))
+            Icon(Icons.Rounded.Search, contentDescription = null, tint = NavPrimary, modifier = Modifier.size(21.dp))
             Text(
                 text = destination?.name ?: "Πού θέλετε να πάτε;",
                 color = if (destination != null) Color.White else Color.White.copy(alpha = 0.65f),
-                fontSize = 15.sp,
+                fontSize = 14.sp,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.weight(1f),
@@ -435,41 +600,13 @@ private fun BrowseTopOverlay(
             }
         }
 
-        // Quick profile chips row + Rally Co-Driver toggle chip
+        // Quick profile chips row
         Row(
             modifier = Modifier
                 .fillMaxWidth()
                 .horizontalScroll(rememberScrollState()),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            horizontalArrangement = Arrangement.spacedBy(7.dp),
         ) {
-            Surface(
-                shape = RoundedCornerShape(50),
-                color = if (rallyModeEnabled) NavAmber else Color(0xE6142030),
-                border = androidx.compose.foundation.BorderStroke(
-                    1.2.dp,
-                    if (rallyModeEnabled) NavAmber else NavAmber.copy(alpha = 0.6f),
-                ),
-                modifier = Modifier.clickable(onClick = onToggleRallyMode),
-            ) {
-                Row(
-                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(4.dp),
-                ) {
-                    Icon(
-                        Icons.Rounded.Flag,
-                        contentDescription = null,
-                        tint = if (rallyModeEnabled) Color(0xFF0A0F17) else NavAmber,
-                        modifier = Modifier.size(14.dp),
-                    )
-                    Text(
-                        text = if (rallyModeEnabled) "Ράλι ON" else "Ράλι",
-                        color = if (rallyModeEnabled) Color(0xFF0A0F17) else NavAmber,
-                        fontSize = 12.sp,
-                        fontWeight = FontWeight.ExtraBold,
-                    )
-                }
-            }
             RoutingProfile.entries.forEach { profile ->
                 val selected = profile == selectedProfile
                 val accent = Color(android.graphics.Color.parseColor(profile.routeColorHex))
@@ -670,6 +807,114 @@ private fun ActiveNavigationBottomBar(
 }
 
 @Composable
+private fun FreeDriveRallyBottomBar(
+    horizon: FreeDriveHorizonResult?,
+    speedKmh: Double,
+    isSimulating: Boolean,
+    isTracing: Boolean,
+    onRecalculate: () -> Unit,
+    onToggleSim: () -> Unit,
+    onOpenSearch: () -> Unit,
+) {
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(22.dp))
+            .background(
+                Brush.verticalGradient(
+                    listOf(Color(0xF4121B28), Color(0xFA090E16))
+                )
+            )
+            .border(1.dp, NavAmber.copy(alpha = 0.5f), RoundedCornerShape(22.dp))
+            .padding(horizontal = 14.dp, vertical = 12.dp),
+        verticalArrangement = Arrangement.spacedBy(9.dp),
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(44.dp)
+                    .clip(CircleShape)
+                    .background(NavAmber.copy(alpha = 0.16f))
+                    .border(1.5.dp, NavAmber, CircleShape),
+                contentAlignment = Alignment.Center,
+            ) {
+                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                    Text("${speedKmh.roundToInt()}", color = Color.White, fontSize = 14.sp, fontWeight = FontWeight.Black, lineHeight = 14.sp)
+                    Text("km/h", color = NavAmber, fontSize = 7.sp, fontWeight = FontWeight.Bold)
+                }
+            }
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = horizon?.roadName ?: "Αναζήτηση δρόμου...",
+                    color = Color.White,
+                    fontSize = 14.sp,
+                    fontWeight = FontWeight.ExtraBold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                val info = if (horizon != null) {
+                    "${horizon.roadClassLabelEl} • ${formatKm(horizon.route.totalLengthKm)} • ${horizon.stagePlan.corners.size} στρ. • ${horizon.sourceLabel}"
+                } else if (isTracing) {
+                    "Ανίχνευση ορίζοντα μπροστά..."
+                } else {
+                    "Χωρίς προορισμό — αυτόματος συνοδηγός"
+                }
+                Text(info, color = Color.White.copy(alpha = 0.68f), fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            }
+            IconButton(
+                onClick = onRecalculate,
+                modifier = Modifier
+                    .size(36.dp)
+                    .clip(CircleShape)
+                    .background(NavPrimary.copy(alpha = 0.18f)),
+            ) {
+                Icon(Icons.Rounded.Refresh, contentDescription = "Recalculate", tint = NavPrimary, modifier = Modifier.size(19.dp))
+            }
+        }
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Button(
+                onClick = onToggleSim,
+                modifier = Modifier.weight(1.3f),
+                colors = ButtonDefaults.buttonColors(containerColor = if (isSimulating) NavDanger else NavAmber),
+                shape = RoundedCornerShape(12.dp),
+                contentPadding = PaddingValues(vertical = 8.dp),
+            ) {
+                Icon(
+                    if (isSimulating) Icons.Rounded.Stop else Icons.Rounded.PlayArrow,
+                    contentDescription = null,
+                    tint = Color(0xFF0A0F17),
+                    modifier = Modifier.size(18.dp),
+                )
+                Spacer(Modifier.width(5.dp))
+                Text(
+                    if (isSimulating) "Διακοπή Demo" else "Δοκιμή Δρόμου",
+                    color = Color(0xFF0A0F17),
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.ExtraBold,
+                )
+            }
+            OutlinedButton(
+                onClick = onOpenSearch,
+                modifier = Modifier.weight(1f),
+                shape = RoundedCornerShape(12.dp),
+                contentPadding = PaddingValues(vertical = 8.dp),
+            ) {
+                Icon(Icons.Rounded.Search, contentDescription = null, modifier = Modifier.size(16.dp))
+                Spacer(Modifier.width(4.dp))
+                Text("Προορισμός", fontSize = 11.sp, maxLines = 1)
+            }
+        }
+    }
+}
+
+@Composable
 private fun RoutePreviewCard(
     destination: PlaceResult,
     selectedProfile: RoutingProfile,
@@ -681,7 +926,7 @@ private fun RoutePreviewCard(
     routingError: String?,
     trafficDemoMode: Boolean,
     manualBlocksCount: Int,
-    onSelectProfile: (RoutingProfile) -> Unit,
+    onSelectRoute: (String) -> Unit,
     onToggleRallyMode: () -> Unit,
     onToggleTrafficDemo: () -> Unit,
     onStartNav: () -> Unit,
@@ -690,18 +935,32 @@ private fun RoutePreviewCard(
     onClose: () -> Unit,
 ) {
     val active = routeComparison?.activeRoute
+    val allRoutes = routeComparison?.allSelectableRoutes.orEmpty()
     val traffic = routeComparison?.trafficAnalysis
-    val accent = Color(android.graphics.Color.parseColor(selectedProfile.routeColorHex))
+    val accent = Color(android.graphics.Color.parseColor((active?.profile ?: selectedProfile).routeColorHex))
 
     Column(
         modifier = Modifier
             .fillMaxWidth()
-            .clip(RoundedCornerShape(22.dp))
-            .background(Color(0xF2101924))
-            .border(1.dp, accent.copy(alpha = 0.45f), RoundedCornerShape(22.dp))
-            .padding(14.dp),
-        verticalArrangement = Arrangement.spacedBy(10.dp),
+            .clip(RoundedCornerShape(24.dp))
+            .background(
+                Brush.verticalGradient(
+                    listOf(Color(0xF5142030), Color(0xFA0B121B))
+                )
+            )
+            .border(1.dp, accent.copy(alpha = 0.45f), RoundedCornerShape(24.dp))
+            .padding(horizontal = 14.dp, vertical = 12.dp),
+        verticalArrangement = Arrangement.spacedBy(9.dp),
     ) {
+        // Subtle drag handle
+        Box(
+            modifier = Modifier
+                .align(Alignment.CenterHorizontally)
+                .size(width = 36.dp, height = 4.dp)
+                .clip(RoundedCornerShape(2.dp))
+                .background(Color.White.copy(alpha = 0.22f)),
+        )
+
         Row(
             modifier = Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically,
@@ -709,7 +968,14 @@ private fun RoutePreviewCard(
         ) {
             Column(modifier = Modifier.weight(1f)) {
                 Text(destination.name, color = Color.White, fontSize = 15.sp, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                Text(selectedProfile.descriptionEl, color = Color.White.copy(alpha = 0.62f), fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                Text(
+                    if (allRoutes.size > 1) "${allRoutes.size} διαδρομές — πάτησε στον χάρτη ή στις κάρτες"
+                    else selectedProfile.descriptionEl,
+                    color = Color.White.copy(alpha = 0.62f),
+                    fontSize = 11.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
             }
             IconButton(onClick = onClose, modifier = Modifier.size(30.dp)) {
                 Icon(Icons.Rounded.Close, contentDescription = "Κλείσιμο", tint = Color.White.copy(alpha = 0.7f))
@@ -719,7 +985,7 @@ private fun RoutePreviewCard(
         if (isRouting) {
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                 CircularProgressIndicator(modifier = Modifier.size(20.dp), strokeWidth = 2.dp, color = accent)
-                Text("Υπολογισμός διαδρομής & έλεγχος κίνησης...", color = Color.White.copy(alpha = 0.8f), fontSize = 13.sp)
+                Text("Αναζήτηση διαδρομών (στενά, επαρχιακοί & κίνηση)...", color = Color.White.copy(alpha = 0.8f), fontSize = 12.sp)
             }
         } else if (routingError != null) {
             Row(
@@ -731,15 +997,85 @@ private fun RoutePreviewCard(
                 TextButton(onClick = onRetry) { Text("Ξανά") }
             }
         } else if (active != null) {
-            // Main ETA / distance / traffic badge row
+            // Horizontal Multi-Route Picker Cards (choose any of the 2–5 discovered routes!)
+            if (allRoutes.size > 1) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    allRoutes.forEach { candidate ->
+                        val isSelected = candidate.id == active.id
+                        val cardColor = Color(android.graphics.Color.parseColor(candidate.profile.routeColorHex))
+                        Column(
+                            modifier = Modifier
+                                .width(142.dp)
+                                .clip(RoundedCornerShape(14.dp))
+                                .background(if (isSelected) cardColor.copy(alpha = 0.20f) else Color(0xCC162232))
+                                .border(
+                                    width = if (isSelected) 1.6.dp else 1.dp,
+                                    color = if (isSelected) cardColor else Color.White.copy(alpha = 0.14f),
+                                    shape = RoundedCornerShape(14.dp),
+                                )
+                                .clickable { onSelectRoute(candidate.id) }
+                                .padding(horizontal = 10.dp, vertical = 8.dp),
+                            verticalArrangement = Arrangement.spacedBy(3.dp),
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(width = 3.5.dp, height = 12.dp)
+                                        .clip(RoundedCornerShape(2.dp))
+                                        .background(cardColor),
+                                )
+                                Text(
+                                    text = candidate.label,
+                                    color = if (isSelected) cardColor else Color.White.copy(alpha = 0.85f),
+                                    fontSize = 10.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                            Text(
+                                text = formatDuration(candidate.effectiveDurationSec),
+                                color = Color.White,
+                                fontSize = 17.sp,
+                                fontWeight = FontWeight.ExtraBold,
+                            )
+                            Text(
+                                text = formatKm(candidate.totalLengthKm),
+                                color = Color.White.copy(alpha = 0.68f),
+                                fontSize = 11.sp,
+                            )
+                        }
+                    }
+                }
+            } else {
+                // Single-route summary
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    Text(formatDuration(active.effectiveDurationSec), color = accent, fontSize = 24.sp, fontWeight = FontWeight.ExtraBold)
+                    Text("• ${formatKm(active.totalLengthKm)}", color = Color.White, fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
+                    Spacer(Modifier.weight(1f))
+                }
+            }
+
+            // Road signals count summary + traffic badge + Demo toggle
             Row(
-                modifier = Modifier.fillMaxWidth(),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(7.dp),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(10.dp),
             ) {
-                Text(formatDuration(active.effectiveDurationSec), color = accent, fontSize = 24.sp, fontWeight = FontWeight.ExtraBold)
-                Text("• ${formatKm(active.totalLengthKm)}", color = Color.White, fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
-                Spacer(Modifier.weight(1f))
                 if (traffic != null) {
                     val savedMin = (traffic.estimatedSavedSeconds / 60.0).roundToInt()
                     val delayMin = (traffic.totalDelaySeconds / 60.0).roundToInt()
@@ -747,7 +1083,7 @@ private fun RoutePreviewCard(
                         active.isBypass && savedMin > 0 -> NavEmerald
                         delayMin >= 3 -> NavDanger
                         traffic.isSimulated -> NavAmber
-                        else -> Color.White.copy(alpha = 0.2f)
+                        else -> NavPrimary
                     }
                     val badgeText = when {
                         active.isBypass && savedMin > 0 -> "Παράκαμψη -$savedMin λ."
@@ -756,20 +1092,8 @@ private fun RoutePreviewCard(
                         manualBlocksCount > 0 -> "$manualBlocksCount μπλοκ."
                         else -> traffic.sourceLabel
                     }
-                    Surface(color = badgeColor.copy(alpha = 0.22f), shape = RoundedCornerShape(8.dp)) {
-                        Text(badgeText, color = badgeColor, fontSize = 10.sp, fontWeight = FontWeight.Bold, modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp))
-                    }
+                    CountBadge(badgeText, badgeColor)
                 }
-            }
-
-            // Road signals count summary + Demo toggle
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .horizontalScroll(rememberScrollState()),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
                 val lights = featureCounts[RoadFeatureType.TRAFFIC_LIGHT] ?: 0
                 val stops = featureCounts[RoadFeatureType.STOP_SIGN] ?: 0
                 val crossings = featureCounts[RoadFeatureType.CROSSING] ?: 0
@@ -779,10 +1103,7 @@ private fun RoutePreviewCard(
                 if (crossings > 0) CountBadge("Διαβάσεις: $crossings", Color(0xFF3B82F6))
                 if (cams > 0) CountBadge("Κάμερες: $cams", NavAmber)
                 if (rallyStagePlan != null && rallyStagePlan.corners.isNotEmpty()) {
-                    CountBadge(
-                        "Ράλι: ${rallyStagePlan.corners.size} στρ. • ${rallyStagePlan.hairpinCount} φουρκ. • ${rallyStagePlan.difficultyScore}/10",
-                        NavAmber,
-                    )
+                    CountBadge("Ράλι: ${rallyStagePlan.corners.size} στρ. • ${rallyStagePlan.difficultyScore}/10", NavAmber)
                 }
                 Surface(
                     color = if (rallyModeEnabled) NavAmber.copy(alpha = 0.28f) else Color.White.copy(alpha = 0.1f),
@@ -790,7 +1111,7 @@ private fun RoutePreviewCard(
                     modifier = Modifier.clickable(onClick = onToggleRallyMode),
                 ) {
                     Text(
-                        text = if (rallyModeEnabled) "Συνοδηγός Ράλι: ON" else "Συνοδηγός Ράλι",
+                        text = if (rallyModeEnabled) "Ράλι: ON" else "Ράλι",
                         color = if (rallyModeEnabled) NavAmber else Color.White.copy(alpha = 0.85f),
                         fontSize = 10.sp,
                         fontWeight = FontWeight.Bold,
@@ -803,7 +1124,7 @@ private fun RoutePreviewCard(
                     modifier = Modifier.clickable(onClick = onToggleTrafficDemo),
                 ) {
                     Text(
-                        text = if (trafficDemoMode) "Demo Κίνησης: ON" else "Δοκιμή Κίνησης (Demo)",
+                        text = if (trafficDemoMode) "Demo: ON" else "Demo Κίνησης",
                         color = if (trafficDemoMode) NavAmber else Color.White.copy(alpha = 0.8f),
                         fontSize = 10.sp,
                         fontWeight = FontWeight.Bold,
@@ -846,23 +1167,27 @@ private fun CountBadge(text: String, color: Color) {
 }
 
 @Composable
-private fun MapFab(
+private fun RailIconButton(
     icon: androidx.compose.ui.graphics.vector.ImageVector,
+    tint: Color,
     onClick: () -> Unit,
     contentDescription: String,
-    tint: Color = Color.White,
 ) {
-    SmallFloatingActionButton(
+    IconButton(
         onClick = onClick,
-        containerColor = Color(0xE6111B28),
-        contentColor = tint,
-        shape = CircleShape,
-        modifier = Modifier
-            .size(44.dp)
-            .border(1.dp, Color.White.copy(alpha = 0.12f), CircleShape),
+        modifier = Modifier.size(40.dp),
     ) {
-        Icon(icon, contentDescription = contentDescription, modifier = Modifier.size(21.dp))
+        Icon(icon, contentDescription = contentDescription, tint = tint, modifier = Modifier.size(20.dp))
     }
+}
+
+@Composable
+private fun RailDivider() {
+    HorizontalDivider(
+        modifier = Modifier.width(22.dp),
+        thickness = 0.8.dp,
+        color = Color.White.copy(alpha = 0.12f),
+    )
 }
 
 private fun maneuverIconForType(type: Int): androidx.compose.ui.graphics.vector.ImageVector = when (type) {

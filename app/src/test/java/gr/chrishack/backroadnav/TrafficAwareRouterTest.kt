@@ -92,6 +92,7 @@ class TrafficAwareRouterTest {
             language = VoiceLanguage.GREEK,
             tomTomApiKey = "FAKE_TEST_KEY",
             trafficDemoMode = false,
+            enableMultiStrategy = false,
         )
 
         assertTrue("Expected bypass route to be selected", comparison.activeRoute.isBypass)

@@ -9,6 +9,7 @@ data class PlaceResult(
     val subtitle: String = "",
     val point: LatLngPoint,
     val category: String = "",
+    val distanceKm: Double? = null,
 )
 
 @Serializable

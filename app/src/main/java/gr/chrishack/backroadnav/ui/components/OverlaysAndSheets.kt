@@ -5,6 +5,7 @@ import android.net.Uri
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -13,6 +14,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -28,6 +30,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import gr.chrishack.backroadnav.data.UserSettings
+import gr.chrishack.backroadnav.data.formattedDistance
 import gr.chrishack.backroadnav.model.*
 import gr.chrishack.backroadnav.myspoti.MySpotiConnectionStatus
 import gr.chrishack.backroadnav.myspoti.MySpotiFilter
@@ -45,13 +48,14 @@ fun SearchOverlay(
     homePlace: PlaceResult?,
     workPlace: PlaceResult?,
     onQueryChange: (String) -> Unit,
+    onQuickCategory: (String) -> Unit = onQueryChange,
     onSelectPlace: (PlaceResult) -> Unit,
     onClose: () -> Unit,
 ) {
     Column(
         modifier = Modifier
             .fillMaxSize()
-            .background(NavNavy.copy(alpha = 0.97f))
+            .background(NavNavy.copy(alpha = 0.98f))
             .statusBarsPadding()
             .navigationBarsPadding()
             .padding(horizontal = 16.dp, vertical = 12.dp),
@@ -61,10 +65,10 @@ fun SearchOverlay(
             value = query,
             onValueChange = onQueryChange,
             modifier = Modifier.fillMaxWidth(),
-            placeholder = { Text("Αναζήτηση διεύθυνσης ή περιοχής...") },
+            placeholder = { Text("Διεύθυνση, πόλη, χωριό ή POI...") },
             leadingIcon = {
                 IconButton(onClick = onClose) {
-                    Icon(Icons.Rounded.ArrowBack, contentDescription = "Πίσω")
+                    Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = "Πίσω")
                 }
             },
             trailingIcon = {
@@ -77,7 +81,7 @@ fun SearchOverlay(
                 }
             },
             singleLine = true,
-            shape = RoundedCornerShape(16.dp),
+            shape = RoundedCornerShape(18.dp),
             colors = OutlinedTextFieldDefaults.colors(
                 focusedContainerColor = NavSurface,
                 unfocusedContainerColor = NavSurface,
@@ -85,6 +89,39 @@ fun SearchOverlay(
                 unfocusedBorderColor = Color.White.copy(alpha = 0.14f),
             ),
         )
+
+        // Quick nearby category & Greek mountain pass chips
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .horizontalScroll(rememberScrollState()),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            listOf(
+                Triple("Βενζινάδικο", Icons.Rounded.LocalGasStation, NavAmber),
+                Triple("Πάρκινγκ", Icons.Rounded.LocalParking, NavPrimary),
+                Triple("Καφέ", Icons.Rounded.LocalCafe, Color(0xFFD97706)),
+                Triple("Εστιατόριο", Icons.Rounded.Restaurant, NavEmerald),
+                Triple("Πάρνηθα", Icons.Rounded.Terrain, NavEmerald),
+                Triple("Πεντέλη", Icons.Rounded.Terrain, NavPurple),
+            ).forEach { (label, icon, tint) ->
+                Surface(
+                    shape = RoundedCornerShape(50),
+                    color = NavSurfaceHigh,
+                    border = androidx.compose.foundation.BorderStroke(1.dp, tint.copy(alpha = 0.35f)),
+                    modifier = Modifier.clickable { onQuickCategory(label) },
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(5.dp),
+                    ) {
+                        Icon(icon, contentDescription = null, tint = tint, modifier = Modifier.size(15.dp))
+                        Text(label, color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                    }
+                }
+            }
+        }
 
         // Quick Home / Work shortcuts
         if (query.isBlank() && (homePlace != null || workPlace != null)) {
@@ -115,7 +152,8 @@ fun SearchOverlay(
         ) {
             if (query.isNotBlank()) {
                 items(results, key = { it.id }) { place ->
-                    PlaceRow(place = place, icon = Icons.Rounded.LocationOn, iconTint = NavPrimary, onClick = { onSelectPlace(place) })
+                    val (catIcon, catTint) = categoryIconAndColor(place.category)
+                    PlaceRow(place = place, icon = catIcon, iconTint = catTint, onClick = { onSelectPlace(place) })
                 }
                 if (!isSearching && results.isEmpty() && query.trim().length >= 2) {
                     item {
@@ -194,9 +232,36 @@ private fun PlaceRow(
                 Text(place.subtitle, color = Color.White.copy(alpha = 0.62f), fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
             }
         }
-        Icon(Icons.Rounded.NorthWest, contentDescription = null, tint = Color.White.copy(alpha = 0.35f), modifier = Modifier.size(18.dp))
+        val distText = place.formattedDistance()
+        if (distText != null) {
+            Surface(
+                color = iconTint.copy(alpha = 0.16f),
+                shape = RoundedCornerShape(8.dp),
+            ) {
+                Text(
+                    text = distText,
+                    color = iconTint,
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.Bold,
+                    modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp),
+                )
+            }
+        } else {
+            Icon(Icons.Rounded.NorthWest, contentDescription = null, tint = Color.White.copy(alpha = 0.35f), modifier = Modifier.size(18.dp))
+        }
     }
 }
+
+private fun categoryIconAndColor(category: String): Pair<androidx.compose.ui.graphics.vector.ImageVector, Color> =
+    when (category.lowercase()) {
+        "fuel", "gas_station" -> Icons.Rounded.LocalGasStation to NavAmber
+        "parking" -> Icons.Rounded.LocalParking to NavPrimary
+        "cafe", "coffee_shop" -> Icons.Rounded.LocalCafe to Color(0xFFD97706)
+        "restaurant", "fast_food" -> Icons.Rounded.Restaurant to NavEmerald
+        "peak", "mountain_pass", "saddle" -> Icons.Rounded.Terrain to NavEmerald
+        "village", "town", "city", "suburb" -> Icons.Rounded.LocationCity to NavPurple
+        else -> Icons.Rounded.LocationOn to NavPrimary
+    }
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable

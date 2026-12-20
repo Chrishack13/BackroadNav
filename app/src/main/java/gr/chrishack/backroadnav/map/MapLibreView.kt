@@ -71,6 +71,7 @@ fun MapLibreView(
     roadFeatures: List<RoadFeature>,
     rallyStagePlan: RallyStagePlan?,
     rallyModeEnabled: Boolean,
+    freeDriveHorizonRoute: NavRoute? = null,
     destinationPoint: LatLngPoint?,
     userLocation: LocationFix?,
     isNavigating: Boolean,
@@ -80,6 +81,7 @@ fun MapLibreView(
     onCameraBoundsIdle: (BoundingBox) -> Unit,
     onUserManualPan: () -> Unit,
     onLongPress: (LatLngPoint) -> Unit,
+    onSelectRoute: (String) -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     val context = LocalContext.current
@@ -99,6 +101,8 @@ fun MapLibreView(
     val latestOnBounds by rememberUpdatedState(onCameraBoundsIdle)
     val latestOnPan by rememberUpdatedState(onUserManualPan)
     val latestOnLongPress by rememberUpdatedState(onLongPress)
+    val latestOnSelectRoute by rememberUpdatedState(onSelectRoute)
+    val latestRouteComparison by rememberUpdatedState(routeComparison)
     val latestFollowUser by rememberUpdatedState(followUser)
     val latestIsNavigating by rememberUpdatedState(isNavigating)
 
@@ -162,8 +166,8 @@ fun MapLibreView(
         }
     }
 
-    // Update Route, Baseline, Alternates, Congestion & Manual Avoidance Zones
-    LaunchedEffect(mapRef, styleReady, routeComparison) {
+    // Update Route, Baseline, Alternates, Free-Drive Horizon, Congestion & Manual Avoidance Zones
+    LaunchedEffect(mapRef, styleReady, routeComparison, freeDriveHorizonRoute) {
         val style = mapRef?.style ?: return@LaunchedEffect
         if (!styleReady) return@LaunchedEffect
 
@@ -175,7 +179,7 @@ fun MapLibreView(
             } else FeatureCollection.fromFeatures(emptyArray())
         )
 
-        // Alternates
+        // Alternates (clickable candidate routes rendered distinctly on map)
         val altFeatures = routeComparison?.alternates.orEmpty().mapNotNull { alt ->
             if (alt.shape.size >= 2) {
                 Feature.fromGeometry(LineString.fromLngLats(alt.shape.map { Point.fromLngLat(it.lon, it.lat) }))
@@ -183,15 +187,21 @@ fun MapLibreView(
         }
         style.getSourceAs<GeoJsonSource>(SRC_ALT_ROUTES)?.setGeoJson(FeatureCollection.fromFeatures(altFeatures))
 
-        // Active route
+        // Active route OR Free-Drive Rally Electronic Horizon (vivid amber when no destination)
+        val horizon = freeDriveHorizonRoute
         val active = routeComparison?.activeRoute
-        val activeColorHex = active?.profile?.routeColorHex ?: "#38BDF8"
+        val displayedRoute = if (horizon != null && active == null) horizon else active
+        val activeColorHex = if (horizon != null && active == null) {
+            "#F59E0B"
+        } else {
+            displayedRoute?.profile?.routeColorHex ?: "#38BDF8"
+        }
         style.getLayerAs<LineLayer>(LYR_ACTIVE_ROUTE)?.setProperties(
             PropertyFactory.lineColor(Color.parseColor(activeColorHex))
         )
         style.getSourceAs<GeoJsonSource>(SRC_ACTIVE_ROUTE)?.setGeoJson(
-            if (active != null && active.shape.size >= 2) {
-                FeatureCollection.fromFeature(Feature.fromGeometry(LineString.fromLngLats(active.shape.map { Point.fromLngLat(it.lon, it.lat) })))
+            if (displayedRoute != null && displayedRoute.shape.size >= 2) {
+                FeatureCollection.fromFeature(Feature.fromGeometry(LineString.fromLngLats(displayedRoute.shape.map { Point.fromLngLat(it.lon, it.lat) })))
             } else FeatureCollection.fromFeatures(emptyArray())
         )
 
@@ -356,6 +366,25 @@ fun MapLibreView(
                         latestOnLongPress(LatLngPoint(latLng.latitude, latLng.longitude))
                         true
                     }
+
+                    // Tap any alternate route polyline directly on the map to select it!
+                    map.addOnMapClickListener { latLng ->
+                        val comp = latestRouteComparison
+                        if (comp != null && !latestIsNavigating) {
+                            val tapped = LatLngPoint(latLng.latitude, latLng.longitude)
+                            val zoom = map.cameraPosition.zoom
+                            val thresholdMeters = (60_000.0 / Math.pow(2.0, zoom)).coerceIn(28.0, 220.0)
+                            val best = comp.allSelectableRoutes
+                                .filter { it.shape.size >= 2 }
+                                .map { r -> r to GeoUtils.snapToPolyline(tapped, r.shape).second }
+                                .minByOrNull { it.second }
+                            if (best != null && best.second <= thresholdMeters && best.first.id != comp.activeRoute.id) {
+                                latestOnSelectRoute(best.first.id)
+                                return@addOnMapClickListener true
+                            }
+                        }
+                        false
+                    }
                 }
             }
         },
@@ -421,13 +450,14 @@ private fun setupManagedLayers(style: Style) {
         }
     )
 
-    // Alternate routes
+    // Alternate routes (clickable candidate corridors rendered distinctly)
     style.addLayer(
         LineLayer(LYR_ALT_ROUTES, SRC_ALT_ROUTES).apply {
             setProperties(
-                PropertyFactory.lineColor(Color.parseColor("#64748B")),
-                PropertyFactory.lineWidth(5f),
-                PropertyFactory.lineDasharray(arrayOf(1.6f, 1.2f)),
+                PropertyFactory.lineColor(Color.parseColor("#94A3B8")),
+                PropertyFactory.lineWidth(6.5f),
+                PropertyFactory.lineOpacity(0.85f),
+                PropertyFactory.lineDasharray(arrayOf(1.8f, 1.0f)),
                 PropertyFactory.lineCap(Property.LINE_CAP_ROUND),
                 PropertyFactory.lineJoin(Property.LINE_JOIN_ROUND),
             )

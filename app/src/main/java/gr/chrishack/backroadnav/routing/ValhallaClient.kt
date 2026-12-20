@@ -52,6 +52,8 @@ class ValhallaClient(
         excludePolygons: List<List<List<Double>>> = emptyList(),
         alternates: Int = 2,
         ignoreUserTuning: Boolean = false,
+        shortest: Boolean = false,
+        headingDeg: Double? = null,
     ): String {
         val useMoto = profile.preferMotorcycleCosting ||
             (tuning.vehicleMode == VehicleMode.MOTORCYCLE && profile != RoutingProfile.FASTEST)
@@ -90,6 +92,10 @@ class ValhallaClient(
                     put("lat", origin.lat)
                     put("lon", origin.lon)
                     put("type", "break")
+                    if (headingDeg != null) {
+                        put("heading", ((headingDeg % 360.0 + 360.0) % 360.0).toInt())
+                        put("heading_tolerance", 55)
+                    }
                 }
                 addJsonObject {
                     put("lat", destination.lat)
@@ -105,8 +111,11 @@ class ValhallaClient(
                     put("use_ferry", round2(profile.useFerry))
                     put("use_living_streets", round2(effectiveLiving))
                     put("use_tracks", round2(effectiveTracks))
-                    put("maneuver_penalty", profile.maneuverPenalty)
+                    put("maneuver_penalty", if (shortest) 0 else profile.maneuverPenalty)
                     put("alley_factor", profile.alleyFactor)
+                    if (shortest) {
+                        put("shortest", true)
+                    }
                     if (useMoto) {
                         val trails = if (!ignoreUserTuning && tuning.avoidUnpaved) 0.0 else profile.useTrailsMoto
                         put("use_trails", round2(trails))
@@ -153,6 +162,8 @@ class ValhallaClient(
         alternates: Int = 2,
         isBypass: Boolean = false,
         ignoreUserTuning: Boolean = false,
+        shortest: Boolean = false,
+        headingDeg: Double? = null,
     ): List<NavRoute> = withContext(Dispatchers.IO) {
         val attemptPolygons = mutableListOf<List<List<List<Double>>>>()
         attemptPolygons.add(excludePolygons)
@@ -176,6 +187,8 @@ class ValhallaClient(
                 excludePolygons = polys,
                 alternates = alternates,
                 ignoreUserTuning = ignoreUserTuning,
+                shortest = shortest,
+                headingDeg = headingDeg,
             )
             val request = Request.Builder()
                 .url(endpoint)
